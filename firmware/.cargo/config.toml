@@ -1,0 +1,14 @@
+[build]
+target = "xtensa-esp32s3-none-elf"
+
+[target.xtensa-esp32s3-none-elf]
+rustflags = ["-C", "link-arg=-nostartfiles", "-C", "link-arg=-Ttailtec-direct-boot.x"]
+
+[unstable]
+build-std = ["core", "alloc"]
+
+[env]
+# The direct-boot linker reserves the other 32 KiB for the heap.
+ESP_HAL_CONFIG_DATA_CACHE_SIZE = { value = "32KB", force = true }
+ESP_RADIO_CONFIG_WIFI_MAX_BURST_SIZE = "16"
+ESP_RTOS_CONFIG_TICK_RATE_HZ = "1000"

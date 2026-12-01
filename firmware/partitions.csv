@@ -1,0 +1,5 @@
+# Name, Type, SubType, Offset, Size
+nvs, data, nvs, 0x9000, 0x6000
+factory, app, factory, 0x10000, 0x7ed000
+tailtec_identity, data, undefined, 0x7fd000, 0x1000
+wifi_profiles, data, undefined, 0x7fe000, 0x2000

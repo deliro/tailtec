@@ -1,0 +1,213 @@
+use core::cell::{Cell, RefCell};
+
+use embassy_time::{Duration, Instant};
+use tailtec_core::netmap::{MapError, MapSnapshot, MapUpdate};
+
+pub const WATCHDOG: Duration = Duration::from_secs(120);
+
+#[derive(Clone, Copy)]
+enum StreamUpdate {
+    Current,
+    Replacement,
+}
+
+pub struct LiveMap {
+    snapshot: RefCell<MapSnapshot>,
+    valid_until: Cell<Option<Instant>>,
+    received_initial: Cell<Option<Instant>>,
+    received_self: Cell<Option<Instant>>,
+    control_key: Cell<Option<[u8; 32]>>,
+    revision: Cell<u32>,
+}
+
+impl LiveMap {
+    pub const fn new() -> Self {
+        Self {
+            snapshot: RefCell::new(MapSnapshot::new()),
+            valid_until: Cell::new(None),
+            received_initial: Cell::new(None),
+            received_self: Cell::new(None),
+            control_key: Cell::new(None),
+            revision: Cell::new(0),
+        }
+    }
+
+    // Readers must finish synchronously and recheck on each packet.
+    pub fn with_snapshot<T>(&self, read: impl FnOnce(&MapSnapshot) -> T) -> Option<T> {
+        if !self.is_available() {
+            return None;
+        }
+        let snapshot = self.snapshot.try_borrow().ok()?;
+        Some(read(&snapshot))
+    }
+
+    pub(super) const fn deadline(&self) -> Option<Instant> {
+        self.valid_until.get()
+    }
+
+    pub fn is_available(&self) -> bool {
+        self.deadline()
+            .is_some_and(|deadline| Instant::now() < deadline)
+    }
+
+    pub(crate) fn remaining_at(&self, now: Instant) -> Option<Duration> {
+        self.valid_until
+            .get()
+            .and_then(|deadline| deadline.checked_duration_since(now))
+    }
+
+    pub fn revision(&self) -> Option<u32> {
+        self.is_available().then(|| self.revision.get())
+    }
+
+    pub fn start(&self) -> Result<(), &'static str> {
+        self.valid_until.set(None);
+        self.received_initial.set(None);
+        self.received_self.set(None);
+        self.control_key.set(None);
+        let mut snapshot = self.snapshot.try_borrow_mut().map_err(|_| "map busy")?;
+        *snapshot = MapSnapshot::new();
+        Ok(())
+    }
+
+    pub fn stop(&self, retain: bool) {
+        self.valid_until.set(None);
+        self.received_initial.set(None);
+        self.received_self.set(None);
+        self.control_key.set(None);
+        if !retain && let Ok(mut snapshot) = self.snapshot.try_borrow_mut() {
+            snapshot.invalidate();
+        }
+    }
+
+    pub fn set_control_key(&self, key: [u8; 32]) {
+        self.control_key.set(Some(key));
+    }
+
+    pub const fn received_initial(&self) -> Option<Instant> {
+        self.received_initial.get()
+    }
+
+    pub fn received_self_after(&self, instant: Instant) -> bool {
+        self.received_self
+            .get()
+            .is_some_and(|received| received > instant)
+    }
+
+    pub fn control_key(&self) -> Option<[u8; 32]> {
+        if !self.is_available() {
+            return None;
+        }
+        self.control_key.get()
+    }
+
+    pub fn publish(
+        &self,
+        update: MapUpdate,
+        expected_key: &[u8; 32],
+        clock: (u64, Instant),
+    ) -> Result<Option<Instant>, &'static str> {
+        self.publish_update(update, expected_key, clock, StreamUpdate::Current)
+    }
+
+    pub(super) fn replace(
+        &self,
+        update: MapUpdate,
+        expected_key: &[u8; 32],
+        clock: (u64, Instant),
+    ) -> Result<Option<Instant>, &'static str> {
+        self.publish_update(update, expected_key, clock, StreamUpdate::Replacement)
+    }
+
+    fn publish_update(
+        &self,
+        mut update: MapUpdate,
+        expected_key: &[u8; 32],
+        clock: (u64, Instant),
+        source: StreamUpdate,
+    ) -> Result<Option<Instant>, &'static str> {
+        // A keepalive cannot authorize a new stream against an earlier snapshot.
+        if matches!(source, StreamUpdate::Replacement) && update.keep_alive {
+            return Ok(None);
+        }
+        let previous_deadline = self.valid_until.replace(None);
+        let mut snapshot = self.snapshot.try_borrow_mut().map_err(|_| "map busy")?;
+        if matches!(source, StreamUpdate::Replacement) {
+            // A new map request has no session handle. Clear all stream-scoped
+            // policy before applying its first full response, including omitted fields.
+            update.control_time = update.control_time.max(snapshot.control_time());
+            *snapshot = MapSnapshot::new();
+        }
+        let has_self = !update.keep_alive && update.node.is_some();
+        if update
+            .node
+            .as_ref()
+            .is_some_and(|node| &node.key != expected_key)
+        {
+            return Err("map identity");
+        }
+        let changed = !update.keep_alive;
+        snapshot.apply(update).map_err(map_error)?;
+        let Some(node) = snapshot.node() else {
+            return Ok(None);
+        };
+        // Validate the cutoff at commit time as applying a full map takes time.
+        let now = Instant::now();
+        if previous_deadline.is_some_and(|deadline| now >= deadline) {
+            return Err("map stale");
+        }
+        let (unix_secs, received) = clock;
+        let expiry = node
+            .key_expiry
+            .map(|expiry| {
+                Duration::try_from_secs(expiry.saturating_sub(unix_secs))
+                    .and_then(|elapsed| received.checked_add(elapsed))
+                    .ok_or("time")
+            })
+            .transpose()?;
+        if node.expired || expiry.is_some_and(|deadline| deadline <= now) {
+            return Err("map expired");
+        }
+        let fresh_until = now.checked_add(WATCHDOG).ok_or("time")?;
+        let deadline = expiry.map_or(fresh_until, |expiry| expiry.min(fresh_until));
+        if changed {
+            self.revision.set(self.revision.get().wrapping_add(1));
+        }
+        if self.received_initial.get().is_none() {
+            self.received_initial.set(Some(now));
+        }
+        if has_self {
+            self.received_self.set(Some(now));
+        }
+        self.valid_until.set(Some(deadline));
+        Ok(Some(deadline))
+    }
+}
+
+pub const fn map_error(error: MapError) -> &'static str {
+    match error {
+        MapError::Capacity => "map capacity",
+        MapError::Allocation => "memory",
+        MapError::Invalid => "map invalid",
+        MapError::MissingInitial => "map missing initial",
+    }
+}
+
+pub fn report_map(snapshot: &MapSnapshot, bytes: usize, initial: bool) {
+    let Some(summary) = snapshot.summary() else {
+        return;
+    };
+    if initial && let Some(node) = snapshot.node() {
+        for prefix in node.addresses.as_slice() {
+            esp_println::println!("TAILTEC MAP ADDRESS {}/{}", prefix.address(), prefix.bits());
+        }
+    }
+    esp_println::println!(
+        "TAILTEC MAP {} bytes={} peers={} derp_regions={} rules={}",
+        if initial { "SNAPSHOT" } else { "UPDATE" },
+        bytes,
+        summary.peers,
+        summary.derp_regions,
+        summary.rules
+    );
+}

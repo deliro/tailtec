@@ -1,0 +1,12 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+
+disallowed-macros = [
+    { path = "core::assert", reason = "Return a recoverable error in production." },
+    { path = "core::assert_eq", reason = "Use assertions only in tests." },
+    { path = "core::assert_ne", reason = "Use assertions only in tests." },
+    { path = "core::debug_assert", reason = "Debug firmware must also be panic-free." },
+    { path = "core::debug_assert_eq", reason = "Use assertions only in tests." },
+    { path = "core::debug_assert_ne", reason = "Use assertions only in tests." },
+]

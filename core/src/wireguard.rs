@@ -1,0 +1,354 @@
+//! A `WireGuard` tunnel bound to one current control-map peer.
+
+mod echo;
+
+pub use echo::{EchoProbe, echo_reply};
+pub use wireguard_sans_io::{Encapsulated, EntropyError, EntropySource, Now, PollOutput, Ticks};
+
+use core::{
+    net::Ipv4Addr,
+    num::NonZeroU16,
+    sync::atomic::{AtomicU32, Ordering},
+};
+use wireguard_sans_io::{Config, PublicKey, Received, StaticSecret, Tunnel};
+
+use crate::netmap::MapSnapshot;
+
+const MTU: u16 = 1280;
+pub const MAX_DATAGRAM_BYTES: usize = (MTU as usize).saturating_add(32);
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Error {
+    PeerUnavailable,
+    InvalidPacket,
+    Policy,
+    Protocol(wireguard_sans_io::Error),
+}
+
+impl Error {
+    /// An outgoing packet needs the `WireGuard` session to finish establishing.
+    #[must_use]
+    pub const fn awaiting_handshake(&self) -> bool {
+        matches!(
+            self,
+            Self::Protocol(wireguard_sans_io::Error::NotEstablished)
+        )
+    }
+
+    /// The sender used a receiver index absent from the current session.
+    #[must_use]
+    pub const fn unknown_receiver_index(&self) -> bool {
+        matches!(
+            self,
+            Self::Protocol(wireguard_sans_io::Error::UnknownReceiverIndex)
+        )
+    }
+}
+
+impl From<wireguard_sans_io::Error> for Error {
+    fn from(error: wireguard_sans_io::Error) -> Self {
+        Self::Protocol(error)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Source<'a> {
+    Direct {
+        cookie_address: &'a [u8],
+        under_load: bool,
+    },
+    Derp {
+        sender: &'a [u8; 32],
+    },
+}
+
+pub enum Ingress<'a> {
+    Data(&'a [u8]),
+    Reply(&'a [u8]),
+    HandshakeComplete,
+    Keepalive,
+    Idle,
+}
+
+/// Counts complete inner IP bytes in both directions from the node's perspective.
+#[derive(Default)]
+pub struct Traffic {
+    rx: AtomicU32,
+    tx: AtomicU32,
+}
+
+impl Traffic {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            rx: AtomicU32::new(0),
+            tx: AtomicU32::new(0),
+        }
+    }
+
+    /// Read wrapping cumulative totals in (RX, TX) order.
+    #[must_use]
+    pub fn totals(&self) -> (u32, u32) {
+        (
+            self.rx.load(Ordering::Relaxed),
+            self.tx.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Record inner bytes after the encoded datagram has been sent successfully.
+    pub fn sent(&self, bytes: usize) {
+        if bytes != 0 {
+            self.tx
+                .fetch_add(u32::try_from(bytes).unwrap_or_default(), Ordering::Relaxed);
+        }
+    }
+
+    fn received(&self, bytes: usize) {
+        self.rx
+            .fetch_add(u32::try_from(bytes).unwrap_or_default(), Ordering::Relaxed);
+    }
+}
+
+pub struct Peer {
+    tunnel: Tunnel,
+    local_ip: Ipv4Addr,
+    remote_ip: Ipv4Addr,
+    local_key: [u8; 32],
+    remote_key: [u8; 32],
+    traffic: Option<&'static Traffic>,
+}
+
+impl Peer {
+    /// Select one peer using its assigned IPv4 address in the current map.
+    ///
+    /// # Errors
+    /// Returns an error for an unavailable peer or a key inconsistent with the map.
+    pub fn new(
+        map: &MapSnapshot,
+        private: [u8; 32],
+        peer_ip: Ipv4Addr,
+        now: Now,
+    ) -> Result<Self, Error> {
+        Self::build(map, private, peer_ip, now, core::convert::identity)
+    }
+
+    /// Initialize existing peer storage after validating the map and its keys.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::new`] and leaves `slot` unchanged on failure.
+    pub fn init_in(
+        slot: &mut Option<Self>,
+        map: &MapSnapshot,
+        private: [u8; 32],
+        peer_ip: Ipv4Addr,
+        now: Now,
+    ) -> Result<(), Error> {
+        Self::build(map, private, peer_ip, now, |peer| *slot = Some(peer))
+    }
+
+    /// Replace the peer in existing storage after checking the current map.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::new`] and leaves the peer unchanged on failure.
+    pub fn rebind(
+        &mut self,
+        map: &MapSnapshot,
+        private: [u8; 32],
+        peer_ip: Ipv4Addr,
+        now: Now,
+    ) -> Result<(), Error> {
+        Self::build(map, private, peer_ip, now, |mut peer| {
+            peer.traffic = self.traffic;
+            *self = peer;
+        })
+    }
+
+    fn build<T>(
+        map: &MapSnapshot,
+        private: [u8; 32],
+        peer_ip: Ipv4Addr,
+        now: Now,
+        finish: impl FnOnce(Self) -> T,
+    ) -> Result<T, Error> {
+        let static_key = StaticSecret::from_bytes(private);
+        let local_key = *static_key.public_key().as_bytes();
+        let local_ip = map
+            .local_ipv4(now.unix_secs)
+            .ok_or(Error::PeerUnavailable)?;
+        if map.node().is_none_or(|node| node.key != local_key) {
+            return Err(Error::PeerUnavailable);
+        }
+        let peer_key = map
+            .peer_for_ipv4(peer_ip, now.unix_secs)
+            .ok_or(Error::PeerUnavailable)?
+            .key;
+        let mut config = Config::new(static_key, PublicKey::from_bytes(peer_key));
+        config.mtu = NonZeroU16::new(MTU);
+        let tunnel = Tunnel::new(config)?;
+        Ok(finish(Self {
+            tunnel,
+            local_ip,
+            remote_ip: peer_ip,
+            local_key,
+            remote_key: peer_key,
+            traffic: None,
+        }))
+    }
+
+    /// Use these counters for all authenticated inner IP packets received by this peer.
+    pub const fn track_traffic(&mut self, traffic: &'static Traffic) {
+        self.traffic = Some(traffic);
+    }
+
+    #[must_use]
+    pub const fn local_ip(&self) -> Ipv4Addr {
+        self.local_ip
+    }
+
+    #[must_use]
+    pub const fn peer_ip(&self) -> Ipv4Addr {
+        self.remote_ip
+    }
+
+    #[must_use]
+    pub const fn key(&self) -> &[u8; 32] {
+        &self.remote_key
+    }
+
+    #[must_use]
+    pub fn is_current(&self, map: &MapSnapshot, now: Now) -> bool {
+        map.local_ipv4(now.unix_secs) == Some(self.local_ip)
+            && map.node().is_some_and(|node| node.key == self.local_key)
+            && map
+                .peer_for_ipv4(self.remote_ip, now.unix_secs)
+                .is_some_and(|node| node.key == self.remote_key)
+    }
+
+    /// Start a handshake without an inner packet when a peer needs a new session.
+    ///
+    /// # Errors
+    /// Rejects changed map bindings and failed protocol operations. When the
+    /// protocol rate limit is still active, returns `Ok(None)`.
+    pub fn start_handshake<'a>(
+        &mut self,
+        map: &MapSnapshot,
+        now: Now,
+        out: &'a mut [u8],
+        entropy: &mut dyn EntropySource,
+    ) -> Result<Option<&'a [u8]>, Error> {
+        if !self.is_current(map, now) {
+            return Err(Error::PeerUnavailable);
+        }
+        match self.tunnel.initiate_handshake(now, out, entropy) {
+            Ok(packet) => Ok(Some(packet)),
+            Err(wireguard_sans_io::Error::HandshakeRateLimited) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Encode an unpadded IPv4 packet addressed to this peer.
+    ///
+    /// # Errors
+    /// Rejects invalid or misrouted packets, changed map bindings, or failed protocol operations.
+    pub fn encapsulate<'a>(
+        &mut self,
+        map: &MapSnapshot,
+        now: Now,
+        plaintext: &[u8],
+        out: &'a mut [u8],
+        entropy: &mut dyn EntropySource,
+    ) -> Result<Encapsulated<'a>, Error> {
+        if !self.is_current(map, now) {
+            return Err(Error::PeerUnavailable);
+        }
+        if plaintext.len() > usize::from(MTU)
+            || crate::ipv4_packet(plaintext) != Some(plaintext)
+            || addresses(plaintext) != Some((self.local_ip, self.remote_ip))
+        {
+            return Err(Error::InvalidPacket);
+        }
+        Ok(self.tunnel.encapsulate(now, plaintext, out, entropy)?)
+    }
+
+    /// Decipher a datagram and authorize authenticated data against the current map.
+    ///
+    /// # Errors
+    /// Drops invalid datagrams, unexpected keys, and plaintext forbidden by the policy.
+    pub fn decapsulate<'a>(
+        &mut self,
+        map: &MapSnapshot,
+        now: Now,
+        source: Source<'_>,
+        datagram: &[u8],
+        out: &'a mut [u8],
+        entropy: &mut dyn EntropySource,
+    ) -> Result<Ingress<'a>, Error> {
+        if !self.is_current(map, now) {
+            return Err(Error::PeerUnavailable);
+        }
+        if datagram.len() > MAX_DATAGRAM_BYTES {
+            return Err(Error::InvalidPacket);
+        }
+        let (remote, under_load) = match source {
+            Source::Direct {
+                cookie_address,
+                under_load,
+            } => (cookie_address, under_load),
+            Source::Derp { sender } if sender == self.key() => (sender.as_slice(), false),
+            Source::Derp { .. } => return Err(Error::PeerUnavailable),
+        };
+        match self
+            .tunnel
+            .decapsulate(now, remote, under_load, datagram, out, entropy)?
+        {
+            Received::Data(plaintext) => {
+                let packet = crate::ipv4_packet(plaintext).ok_or(Error::Policy)?;
+                if let Some(traffic) = self.traffic {
+                    traffic.received(packet.len());
+                }
+                if !map.permits_inbound_ipv4(&self.remote_key, packet, now.unix_secs)
+                    || addresses(packet) != Some((self.remote_ip, self.local_ip))
+                {
+                    return Err(Error::Policy);
+                }
+                Ok(Ingress::Data(packet))
+            }
+            Received::Reply(reply) => Ok(Ingress::Reply(reply)),
+            Received::HandshakeComplete => Ok(Ingress::HandshakeComplete),
+            Received::Keepalive => Ok(Ingress::Keepalive),
+            Received::CookieStored => Ok(Ingress::Idle),
+        }
+    }
+
+    /// Produce timer-driven protocol output.
+    ///
+    /// # Errors
+    /// Returns an error if the peer bindings have changed or protocol processing fails.
+    pub fn poll<'a>(
+        &mut self,
+        map: &MapSnapshot,
+        now: Now,
+        out: &'a mut [u8],
+        entropy: &mut dyn EntropySource,
+    ) -> Result<PollOutput<'a>, Error> {
+        if !self.is_current(map, now) {
+            return Err(Error::PeerUnavailable);
+        }
+        Ok(self.tunnel.poll(now, out, entropy)?)
+    }
+
+    #[must_use]
+    pub fn next_wake(&self) -> Option<Ticks> {
+        self.tunnel.next_wake()
+    }
+}
+
+fn addresses(packet: &[u8]) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    let [src_1, src_2, src_3, src_4, dst_1, dst_2, dst_3, dst_4] = *packet.get(12..20)? else {
+        return None;
+    };
+    Some((
+        Ipv4Addr::new(src_1, src_2, src_3, src_4),
+        Ipv4Addr::new(dst_1, dst_2, dst_3, dst_4),
+    ))
+}

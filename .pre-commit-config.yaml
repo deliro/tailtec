@@ -1,0 +1,21 @@
+repos:
+  - repo: local
+    hooks:
+      - id: rustfmt
+        name: Rust formatting
+        language: system
+        entry: cargo +stable fmt --all --check
+        pass_filenames: false
+        always_run: true
+      - id: clippy-core
+        name: Clippy (portable core and tests)
+        language: system
+        entry: cargo +stable clippy --locked -p tailtec-core --all-targets --all-features -- -D warnings
+        pass_filenames: false
+        always_run: true
+      - id: clippy-firmware
+        name: Clippy (ESP32-S3)
+        language: system
+        entry: sh -c 'cd firmware && cargo +esp clippy --locked --release --bin tailtec-firmware -- -D warnings'
+        pass_filenames: false
+        always_run: true

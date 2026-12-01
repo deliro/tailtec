@@ -1,0 +1,12 @@
+[package]
+name = "tailtec-ui-preview"
+version = "0.0.0"
+edition = "2024"
+default-run = "tailtec-ui-preview"
+publish = false
+
+[dependencies]
+embedded-graphics = "=0.8.2"
+heapless = "=0.9.4"
+
+[workspace]

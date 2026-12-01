@@ -1,0 +1,580 @@
+#!/usr/bin/env python3
+"""Check the SOCKS, Wi-Fi, map HTTPS and DERP stack budget in a linked Xtensa ELF.
+
+Linked route estimates follow resolved calls and literal addresses. The TLS
+allowance covers frames outside the linked graph. Hardware watermarks remain
+necessary for interrupts, ROM calls, and register-window spills.
+"""
+
+import argparse
+import re
+import subprocess
+import sys
+from typing import NamedTuple, Optional
+
+SERVICE_POLL = (
+    "tailtec_firmware::tunnel_bench::poll_one"
+    "::<tailtec_firmware::tunnel_bench::run_application::{closure#0}>"
+)
+MAX_FRAME = 4096
+SERVICE_PREFIXES = (
+    "tailtec_firmware::tunnel_bench::poll_one::<",
+    "tailtec_firmware::socks5::poll_session::<",
+)
+WIFI_PREFIX = "tailtec_firmware::wifi::poll_watch::<"
+WIFI_POLLS = {
+    function: f"{WIFI_PREFIX}tailtec_firmware::wifi::{function}::{{closure#0}}>"
+    for function in ("serve", "watch_map", "probe_peer", "poll_map", "dispatch_command",
+                     "provision", "reconnect")
+}
+WIFI_JOIN = (
+    f"{WIFI_PREFIX}embassy_futures::join::Join<tailtec_firmware::wifi::check::{{closure#0}}, "
+    "tailtec_firmware::display::run::{closure#0}>>"
+)
+WIFI_STORAGE = "tailtec_firmware::wifi::load_station_storage"
+WIFI_SAVE = "tailtec_firmware::wifi::check_and_save::{closure#0}"
+WIFI_INLINE_SERVE = "tailtec_firmware::wifi::serve::{closure#0}"
+WIFI_BUDGETS = {
+    WIFI_POLLS["dispatch_command"]: 5120,
+    WIFI_STORAGE: 5120,
+    WIFI_SAVE: 6144,
+}
+MAX_WATCH_CHAIN = 7168
+TUNNEL_POLL = (
+    "tailtec_firmware::tunnel_bench::poll_one"
+    "::<tailtec_firmware::control::tunnel::serve::{closure#0}>"
+)
+DERP_ROUTE = (
+    "tailtec_firmware::control::tunnel::poll_route"
+    "::<tailtec_firmware::control::derp::serve::{closure#0}>"
+)
+DERP_POLL = "tailtec_firmware::control::derp::run_probe::{closure#0}"
+DERP_PHASE = "tailtec_firmware::control::derp::poll_phase::<"
+DERP_SERVICE_POLL = (
+    f"{DERP_PHASE}tailtec_firmware::control::derp::run_probe"
+    "<&tailtec_firmware::control::tunnel::Publication>::{closure#0}>"
+)
+DERP_DIAGNOSTIC_POLL = (
+    "tailtec_firmware::control::derp::run_probe"
+    "::<tailtec_firmware::control::tunnel::RouteContext>::{closure#0}"
+)
+DERP_DIAGNOSTIC_PUBLISH = (
+    f"{DERP_PHASE}<tailtec_firmware::control::tunnel::RouteContext as "
+    "tailtec_firmware::control::tunnel::PublishNetwork>::publish::{closure#0}>"
+)
+PUBLISH = "tailtec_firmware::control::noise::map::publish_local_network::{closure#0}"
+PUBLISH_POLL = f"tailtec_firmware::control::tunnel::poll_route::<{PUBLISH}>"
+PUBLICATION_FRAMES = (PUBLISH_POLL, PUBLISH, DERP_DIAGNOSTIC_POLL, DERP_DIAGNOSTIC_PUBLISH)
+
+DERP_PHASES = {
+    "authenticate_connection": "::authenticate_connection::",
+    "open_tls": "::open_tls<",
+    "serve_tcp": "::serve_tcp<",
+    "publish_local_network": "::publish_local_network::",
+    "exchange": "::exchange<",
+    "close_transport": "::close_transport::",
+}
+# The pre-split poll has linked references to both the TLS verification and
+# active TCP route. The split poll calls the separately checked phase polls.
+INLINE_DERP_CALLS = (
+    "<embedded_tls::connection::process_server_verify::<&mut tailtec_firmware::control::tls::Provider>>",
+    "<<tailtec_firmware::control::derp::RelayProbe>::select_tcp_peer>",
+)
+WG_INIT = "<tailtec_core::wireguard::Peer>::init_in"
+WG_REBIND = "<tailtec_core::wireguard::Peer>::rebind"
+WG_X25519 = "wireguard_sans_io::crypto::x25519::x25519"
+DERP_FRAMES = (TUNNEL_POLL, DERP_ROUTE, DERP_POLL, WG_INIT, WG_REBIND, WG_X25519)
+# On the 24-lane relay, the TLS watermark reached the stack guard
+# and the subsequent debug handler reported 832 bytes beyond the bottom.
+# Unchecked supervisor/TLS/crypto/interrupt frames used about 11 KiB
+# beyond the fixed frames below. Budget 12 KiB for the same call paths.
+DERP_TLS_ALLOWANCE = 12 * 1024
+STACK_MARGIN = 1024
+STACK_SYMBOL = re.compile(r"^([0-9a-f]+)\s+.+\s(_stack_(?:end|start)_cpu0)$", re.MULTILINE)
+
+SYMBOL = re.compile(r"^[0-9a-f]+ <(.+)>:$", re.MULTILINE)
+INSTRUCTION = re.compile(r"^\s*[0-9a-f]+:\s+[0-9a-f]+\s+([\w.]+)\s+([^\n]+)", re.MULTILINE)
+ADDRESSED_INSTRUCTION = re.compile(r"^\s*([0-9a-f]+):\s+[0-9a-f]+\s+([\w.]+)\s+([^\n]+)", re.MULTILINE)
+FUNCTION_SIZE = re.compile(r"^([0-9a-f]+) .{6}F \S+\s+([0-9a-f]+) ", re.MULTILINE)
+NUMBER = r"(?:0x[0-9a-f]+|[0-9]+)"
+ENTRY = re.compile(rf"a1,\s*({NUMBER})$")
+LITERAL = re.compile(r"([a-z0-9]+),.+\(([0-9a-f]+)(?:\s|\))")
+DIRECT_CALL = re.compile(r"([0-9a-f]+)\s+<")
+LITERAL_TARGET = re.compile(r"\(([0-9a-f]+)\s+<")
+STANDBY_SYMBOLS = ("::direct::standby::", "::derp::queued_tx::", "::continue_direct::")
+QUEUED_TLS_FLUSH = (
+    "<embedded_tls::asynch::TlsWriter<tailtec_firmware::control::derp::tcp::SplitIo, "
+    "embedded_tls::config::Aes128GcmSha256> as embedded_io_async::Write>::flush::"
+)
+UDP_RECEIVE = "::Standby>::receive::"
+UDP_RECEIVE_CALLS = (
+    "::PacketBuffer<smoltcp::socket::udp::UdpMetadata>>::dequeue",
+    "::Peer>::decapsulate",
+    "::Config>::receive",
+    "::Channel>::open",
+    "::Channel>::pong",
+    "::UdpSocket>::poll_send_to",
+)
+STANDBY_PHASES = {
+    "UDP standby": ("::standby::Standby>::open::", ("::stun::discover",)),
+    "direct continuation": (
+        "::continue_direct::",
+        ("::handle_udp", "::Peer>::decapsulate", "::Standby>::probe", "::Standby>::send"),
+    ),
+    "queued relay": (
+        "::RelayProbe>::serve_tcp<",
+        ("::handle_udp", "::Peer>::decapsulate", "::select_tcp_peer", "::Peer>::rebind",
+         "::Standby>::probe", QUEUED_TLS_FLUSH),
+    ),
+}
+# Cold error reporting and formatting are covered by the existing allowance,
+# rather than traversing their shared delivery and unwinding code as route work.
+NON_ROUTE_CALLS = ("panic", "drop_glue", "::fmt", "Debug", "unwind", "handle_alloc_error")
+
+
+class LinkedFunction(NamedTuple):
+    name: str
+    instructions: list[tuple[str, str]]
+    targets: set[int]
+
+
+def check(disassembly: str, symbol_table: str = "") -> dict[str, int]:
+    if "file format elf32-xtensa-le" not in disassembly:
+        raise ValueError("expected a linked Xtensa ELF")
+    symbols = list(SYMBOL.finditer(disassembly))
+    frames = {}
+    sizes = {int(address, 16): int(size, 16) for address, size in FUNCTION_SIZE.findall(symbol_table)}
+    for i, symbol in enumerate(symbols):
+        name = symbol[1]
+        if not (
+            name.startswith((*SERVICE_PREFIXES, WIFI_PREFIX))
+            or name in (WIFI_JOIN, WIFI_STORAGE, WIFI_SAVE, WIFI_INLINE_SERVE)
+        ):
+            continue
+        if name in frames:
+            raise ValueError(f"duplicate stack frame symbol {name}")
+        start = symbol.end()
+        end = symbols[i + 1].start() if i + 1 < len(symbols) else len(disassembly)
+        address = int(symbol[0].split()[0], 16)
+        instructions = function_instructions(disassembly[start:end], address, sizes.get(address, 0))
+        frames[name] = check_frame(name, instructions, WIFI_BUDGETS.get(name, MAX_FRAME))
+    for name in (SERVICE_POLL, WIFI_JOIN, WIFI_STORAGE, WIFI_SAVE, *WIFI_POLLS.values()):
+        if name not in frames:
+            raise ValueError(f"required stack frame symbol missing: {name}")
+    chain = watch_chain_size(frames)
+    if chain > MAX_WATCH_CHAIN:
+        raise ValueError(f"Wi-Fi watch poll chain is {chain} bytes (limit {MAX_WATCH_CHAIN})")
+    return frames
+
+
+def derp_stack_frames(disassembly: str) -> tuple[dict[str, int], dict[str, int]]:
+    symbols = list(SYMBOL.finditer(disassembly))
+    frames = {}
+    probe_body = ""
+    for i, symbol in enumerate(symbols):
+        name = symbol[1]
+        if name not in (*DERP_FRAMES, *PUBLICATION_FRAMES) and not name.startswith(DERP_PHASE):
+            continue
+        end = symbols[i + 1].start() if i + 1 < len(symbols) else len(disassembly)
+        body = disassembly[symbol.end():end]
+        prologue = INSTRUCTION.findall(body)[:12]
+        frames[name] = check_frame(name, prologue, 16 * 1024)
+        if name == DERP_POLL:
+            probe_body = body
+    application_publishes = DERP_SERVICE_POLL in frames
+    if application_publishes:
+        frames[DERP_POLL] = frames[DERP_SERVICE_POLL]
+    required = (*DERP_FRAMES, *PUBLICATION_FRAMES) if application_publishes else DERP_FRAMES
+    for name in required:
+        if name not in frames:
+            raise ValueError(f"required DERP stack frame symbol missing: {name}")
+    return frames, derp_phase_sizes(frames, probe_body, application_publishes=application_publishes)
+
+
+def derp_phase_sizes(
+    frames: dict[str, int], probe_body: str, *, application_publishes: bool = False
+) -> dict[str, int]:
+    split = {name: size for name, size in frames.items() if name.startswith(DERP_PHASE)}
+    if not split:
+        operands = [value for opcode, value in INSTRUCTION.findall(probe_body)
+                    if opcode == "l32r" or opcode in ("call4", "call8", "call12")]
+        if all(any(callee in value for value in operands) for callee in INLINE_DERP_CALLS):
+            return dict.fromkeys(DERP_PHASES, 0)
+        raise ValueError("unrecognized DERP poll shape: split phases and inlined call sites missing")
+    phases = {}
+    for phase, marker in DERP_PHASES.items():
+        if application_publishes and phase == "publish_local_network":
+            continue
+        matches = [size for name, size in split.items() if marker in name]
+        if not matches:
+            raise ValueError(f"required DERP phase stack frame symbol missing: {phase}")
+        phases[phase] = max(matches)
+    return phases
+
+
+def derp_stack_budget(
+    watch: dict[str, int], frames: dict[str, int], phases: dict[str, int],
+) -> tuple[int, int, int]:
+    watch_chain = watch_chain_size(watch)
+    outer = watch_chain + frames[TUNNEL_POLL] + frames[DERP_ROUTE]
+    probe = outer + frames[DERP_POLL]
+    authenticate = phases["authenticate_connection"] + phases["open_tls"]
+    if DERP_SERVICE_POLL in frames:
+        application = watch_chain + watch[SERVICE_POLL] + frames[PUBLISH_POLL] + frames[PUBLISH]
+        # The UART probe executes publication within its transport poll.
+        diagnostic = watch_chain + frames[DERP_DIAGNOSTIC_POLL] + max(
+            authenticate, frames[DERP_DIAGNOSTIC_PUBLISH] + frames[PUBLISH]
+        )
+        tls = max(probe + authenticate, application, diagnostic) + DERP_TLS_ALLOWANCE
+    else:
+        tls = probe + max(authenticate, phases["publish_local_network"]) + DERP_TLS_ALLOWANCE
+    init = outer + frames[WG_INIT] + frames[WG_X25519]
+    rebind = probe + phases["serve_tcp"] + frames[WG_REBIND] + frames[WG_X25519]
+    return tls, init, rebind
+
+
+def function_instructions(body: str, address: int, size: int) -> list[tuple[str, str]]:
+    if not size:
+        return INSTRUCTION.findall(body)
+    # Objdump may print literal words after the function as instructions.
+    return [
+        (opcode, operands)
+        for location, opcode, operands in ADDRESSED_INSTRUCTION.findall(body)
+        if int(location, 16) < address + size
+    ]
+
+
+def linked_functions(
+    disassembly: str, symbols: list[re.Match[str]], symbol_table: str = "",
+) -> dict[int, LinkedFunction]:
+    functions = {}
+    sizes = {int(address, 16): int(size, 16) for address, size in FUNCTION_SIZE.findall(symbol_table)}
+    for i, symbol in enumerate(symbols):
+        address = int(symbol[0].split()[0], 16)
+        end = symbols[i + 1].start() if i + 1 < len(symbols) else len(disassembly)
+        instructions = function_instructions(disassembly[symbol.end():end], address, sizes.get(address, 0))
+        # LLVM uses literal loads for resolved indirect call targets. Treat
+        # linked function addresses loaded this way as potential callees.
+        targets = set()
+        for opcode, operands in instructions:
+            if opcode == "l32r":
+                target = LITERAL_TARGET.search(operands)
+            elif opcode in ("call0", "call4", "call8", "call12"):
+                target = DIRECT_CALL.match(operands.strip())
+            else:
+                continue
+            if target:
+                targets.add(int(target[1], 16))
+        functions[address] = LinkedFunction(symbol[1], instructions, targets)
+    return functions
+
+
+def linked_phase_budget(
+    root: int, functions: dict[int, LinkedFunction], required: tuple[str, ...],
+) -> tuple[int, int]:
+    cache = {}
+    visiting = set()
+    covered = set()
+
+    def visit(address: int) -> tuple[int, int]:
+        if address in cache:
+            return cache[address]
+        name, instructions, targets = functions[address]
+        if address in visiting:
+            raise ValueError(f"recursive linked DERP call path at {name}")
+        frame = check_frame(name, instructions, 16 * 1024)
+        visiting.add(address)
+        tls = address != root and "embedded_tls::" in name
+        peak, tls_peak = frame, 0
+        if address != root:
+            covered.update(marker for marker in required if marker in name)
+        for child in sorted(targets & functions.keys()):
+            if any(skip in functions[child].name for skip in NON_ROUTE_CALLS):
+                continue
+            child_peak, child_tls = visit(child)
+            peak = max(peak, frame + child_peak)
+            if child_tls:
+                tls_peak = max(tls_peak, frame + child_tls)
+        visiting.remove(address)
+        cache[address] = (peak, peak if tls else tls_peak)
+        return cache[address]
+
+    peak = visit(root)
+    missing = set(required) - covered
+    if missing:
+        raise ValueError(f"{functions[root].name} missing linked path: {', '.join(sorted(missing))}")
+    return peak
+
+
+def standby_stack_budget(
+    disassembly: str, outer: int, *, required: bool = False, symbol_table: str = "",
+) -> dict[str, int]:
+    symbols = list(SYMBOL.finditer(disassembly))
+    has_standby = any(marker in symbol[1] for symbol in symbols for marker in STANDBY_SYMBOLS)
+    if not required and not has_standby:
+        return {}
+
+    functions = linked_functions(disassembly, symbols, symbol_table)
+    probes = [function for function in functions.values() if function.name == DERP_SERVICE_POLL]
+    if not probes:
+        probes = [function for function in functions.values() if function.name == DERP_POLL]
+    if len(probes) != 1:
+        raise ValueError("expected one linked DERP service probe for standby")
+    probe = probes[0]
+    check_frame(probe.name, probe.instructions, 16 * 1024)
+
+    # Newer images process the datagram while it is borrowed from the socket.
+    # Follow that poll's own dequeue, crypto, ingress, and reply paths as well.
+    udp_receive = [address for address, function in functions.items() if UDP_RECEIVE in function.name]
+    for address in udp_receive:
+        linked_phase_budget(address, functions, UDP_RECEIVE_CALLS)
+
+    budgets = {}
+    for phase, (marker, callees) in STANDBY_PHASES.items():
+        if udp_receive:
+            callees = tuple(UDP_RECEIVE if callee == "::handle_udp" else callee for callee in callees)
+        roots = [address for address in probe.targets & functions.keys()
+                 if functions[address].name.startswith(DERP_PHASE) and marker in functions[address].name]
+        if not roots:
+            raise ValueError(f"missing linked DERP phase: {phase}")
+        peaks = [linked_phase_budget(root, functions, callees) for root in roots]
+        budgets[phase] = outer + max(peak for peak, _ in peaks)
+        if phase == "queued relay":
+            budgets["queued relay TLS"] = outer + max(tls for _, tls in peaks) + DERP_TLS_ALLOWANCE
+    return budgets
+
+
+# Watch polls the control map and the tunnel one after the other. Their stack
+# frames are separate even when both futures hold open connections.
+MAP_HTTP = "tailtec_firmware::control::noise::connect_and_upgrade::{closure#0}"
+MAP_TLS = "tailtec_firmware::control::open_tls::{closure#0}"
+TLS_VERIFY = "embedded_tls::connection::process_server_verify::<"
+MAP_HTTPS_OUTER = (
+    r"^main$",
+    r"^<esp_rtos::embassy::Executor>::run::<",
+    r"^<esp_rtos::embassy::Executor>::run_inner::<",
+    r"^<embassy_executor::raw::TaskStorage<tailtec_firmware::__main::.*>::poll$",
+    "^" + re.escape(WIFI_JOIN) + "$",
+    "^" + re.escape(WIFI_POLLS["serve"]) + "$",
+    "^" + re.escape(WIFI_POLLS["watch_map"]) + "$",
+    "^" + re.escape(WIFI_POLLS["poll_map"]) + "$",
+    "^" + re.escape("tailtec_firmware::wifi::poll_map::{closure#0}") + "$",
+    "^" + re.escape(MAP_HTTP) + "$",
+)
+# embedded-tls 0.19 sets Secp256r1 in ClientHello. Noise X25519 follows TLS.
+P256_MULTIPLY = (
+    re.escape("ProjectivePoint<p256::NistP256>>::mul"),
+    r"PointArithmetic<p256::NistP256>>::double$",
+    r"^p256::arithmetic::field::field_impl::fe_mul$",
+)
+MAP_HTTPS_PHASES = {
+    "DNS": (
+        r"^<embassy_net::Stack>::dns_query::",
+        r"^<core::net::ip_addr::Ipv4Addr as core::str::traits::FromStr>::from_str$",
+        r"^<core::net::parser::Parser>::read_ipv4_addr$",
+    ),
+    "TCP setup": (r"^<embassy_net::tcp::TcpSocket>::new$", r"::SocketSet>::add::put$"),
+    "TCP connect": (r"^<embassy_time::timer::TimeoutFuture<<embassy_net::tcp::TcpSocket>::connect<",
+                    r"^<embassy_time::timer::Timer as core::future::future::Future>::poll$",
+                    r"^_embassy_time_schedule_wake$", r"::TimeDriver>::arm_next_wakeup$",
+                    r"::systimer::Alarm>::set_enable$"),
+    "ClientHello P-256": (
+        "^" + re.escape(MAP_TLS) + "$",
+        r"^embedded_tls::connection::client_hello::<",
+        r"^<embedded_tls::write_buffer::WriteBuffer>::write_record::<",
+        *P256_MULTIPLY,
+    ),
+    "ServerHello P-256": (
+        "^" + re.escape(MAP_TLS) + "$",
+        r"^embedded_tls::connection::process_server_hello::<",
+        *P256_MULTIPLY,
+    ),
+    "TLS handshake record decode": (
+        "^" + re.escape(MAP_TLS) + "$",
+        r"^<embedded_tls::record_reader::RecordReader>::read::<.*embassy_net::tcp::TcpSocket",
+        r"^embedded_tls::record_reader::consume::<",
+        r"^<embedded_tls::handshake::ServerHandshake<.*>>::read$",
+        r"^<digest::core_api::ct_variable::CtVariableCoreWrapper<sha2::core_api::Sha256VarCore",
+        r"^sha2::sha256::compress256$",
+        r"^sha2::sha256::soft::schedule$",
+    ),
+    "leaf certificate parse": (
+        "^" + re.escape(MAP_TLS) + "$", f"^{TLS_VERIFY}.*>$", f"^{TLS_VERIFY}.*::{{closure#0}}$",
+        r"^<webpki::end_entity::EndEntityCert as .*>::try_from$",
+        r"^<webpki::cert::Cert>::from_input$",
+        r"^webpki::der::nested::<\(\), <webpki::cert::Cert>::from_input::",
+        r"^<untrusted::input::Input>::read_all::<webpki::cert::remember_cert_extension::",
+        r"^webpki::der::expect_tag$",
+    ),
+    "first RSA heap check": (
+        "^" + re.escape(MAP_TLS) + "$", f"^{TLS_VERIFY}.*>$", f"^{TLS_VERIFY}.*::{{closure#0}}$",
+        r"^<?tailtec_firmware::control::tls::(?:ServerVerifier>::)?require_rsa_memory$",
+        r"^tailtec_firmware::memory::report$", r"^<esp_alloc::EspHeap>::stats$",
+    ),
+}
+
+
+RSA_CHAIN = (
+    "^" + re.escape(MAP_TLS) + "$", f"^{TLS_VERIFY}.*>$", f"^{TLS_VERIFY}.*::{{closure#0}}$",
+    r"^tailtec_firmware::control::tls::verify_rsa_certificate$",
+    r"^<webpki::end_entity::EndEntityCert>::verify_for_usage::<",
+    r"^<webpki::verify_cert::ChainOptions<.*>>::build_chain_inner$",
+)
+RSA_VERIFY_SIGNED_DATA = (r"^webpki::signed_data::verify_signed_data$", r"^webpki::signed_data::verify_signature$")
+RSA_ARITHMETIC = (
+    r"^<tailtec_firmware::control::tls::RsaAlgorithm as .*>::verify_signature$",
+    r"^<num_bigint_dig::biguint::BigUint>::modpow$",
+    r"^num_bigint_dig::algorithms::div::div_rem$",
+    r"^num_bigint_dig::algorithms::mul::mul3$",
+    r"^num_bigint_dig::algorithms::mac::mac3$",
+)
+# rustls-webpki 0.103 permits a partial path with six intermediate CAs.
+MAX_INTERMEDIATE_CERTS = 6
+
+
+def linked_named_path(
+    functions: dict[int, LinkedFunction], stages: tuple[str, ...], parent: Optional[int] = None,
+) -> list[int]:
+    path = []
+    for marker in stages:
+        candidates = functions if parent is None else functions[parent].targets & functions.keys()
+        matches = [address for address in candidates if re.search(marker, functions[address].name)]
+        if len(matches) != 1:
+            origin = "ELF" if parent is None else functions[parent].name
+            raise ValueError(f"expected one map HTTPS path matching {marker} from {origin}")
+        parent = matches[0]
+        path.append(parent)
+    return path
+
+
+def map_https_stack_budget(disassembly: str, symbol_table: str) -> dict[str, int]:
+    functions = linked_functions(disassembly, list(SYMBOL.finditer(disassembly)), symbol_table)
+
+    def size(path: list[int]) -> int:
+        return sum(check_frame(functions[a].name, functions[a].instructions, 16 * 1024) for a in path)
+
+    outer = linked_named_path(functions, MAP_HTTPS_OUTER)
+    base = size(outer)
+    budgets = {
+        name: base + size(linked_named_path(functions, stages, outer[-1]))
+        for name, stages in MAP_HTTPS_PHASES.items()
+    }
+
+    chain = linked_named_path(functions, RSA_CHAIN, outer[-1])
+    chain_frame = chain[-1]
+    if chain_frame not in functions[chain_frame].targets:
+        raise ValueError("expected recursive linked webpki chain builder")
+    verify = linked_named_path(functions, RSA_VERIFY_SIGNED_DATA, chain_frame)
+    # webpki invokes the PKCS#1 verifier through the RsaAlgorithm vtable
+    # supplied by verify_rsa_certificate. Its dynamic edge has no immediate
+    # callee address in the disassembly.
+    arithmetic = linked_named_path(functions, RSA_ARITHMETIC)
+    verification = base + size(chain + verify + arithmetic)
+    intermediate = size([chain_frame])
+    budgets["first RSA arithmetic (one intermediate)"] = verification + intermediate
+    budgets["first RSA arithmetic (six intermediates)"] = verification + MAX_INTERMEDIATE_CERTS * intermediate
+    return budgets
+
+
+def cpu0_stack_reserve(symbol_table: str) -> int:
+    symbols = {name: int(address, 16) for address, name in STACK_SYMBOL.findall(symbol_table)}
+    start = symbols.get("_stack_start_cpu0", 0)
+    end = symbols.get("_stack_end_cpu0", 0)
+    if not end or start <= end:
+        raise ValueError("missing or invalid CPU0 stack linker symbols")
+    return start - end
+
+
+def watch_chain_size(frames: dict[str, int]) -> int:
+    # The map and peer are polled one after the other from the same watcher.
+    serve, watch, peer, netmap = (
+        frames[WIFI_POLLS[name]] for name in ("serve", "watch_map", "probe_peer", "poll_map")
+    )
+    return frames[WIFI_JOIN] + serve + watch + max(peer, netmap)
+
+
+def check_frame(name: str, instructions: list[tuple[str, str]], limit: int) -> int:
+    if not instructions or instructions[0][0] != "entry":
+        raise ValueError(f"{name} has no recognized entry instruction")
+    entry = ENTRY.fullmatch(instructions[0][1].strip())
+    if entry is None:
+        raise ValueError(f"{name} has no recognized fixed frame size")
+    frame = int(entry[1], 0)
+
+    for j, (opcode, operands) in enumerate(instructions):
+        if opcode != "movsp":
+            continue
+        # LLVM can extend the fixed entry frame with l32r/sub/movsp.
+        if j >= 2 and instructions[j - 2][0] == "l32r" and instructions[j - 1][0] == "sub":
+            literal = LITERAL.match(instructions[j - 2][1])
+            if literal:
+                reg = literal[1]
+                subtract = [part.strip() for part in instructions[j - 1][1].split(",")]
+                move = [part.strip() for part in operands.split(",")]
+                if subtract == [reg, "a1", reg] and move == ["a1", reg]:
+                    frame += int(literal[2], 16)
+                    raise ValueError(f"{name} has an extended {frame}-byte stack frame")
+        raise ValueError(f"{name} has an unrecognized stack-pointer adjustment")
+    if frame > limit:
+        raise ValueError(f"{name} stack frame is {frame} bytes (limit {limit})")
+    return frame
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("elf")
+    parser.add_argument("--objdump", default="xtensa-esp32s3-elf-objdump")
+    parser.add_argument(
+        "--require-standby", action="store_true", help="require UDP standby and relay continuation phases"
+    )
+    parser.add_argument(
+        "--require-control-map", action="store_true",
+        help="check linked control map HTTPS stack paths through initial RSA certificate verification",
+    )
+    args = parser.parse_args()
+    try:
+        result = subprocess.run(
+            [args.objdump, "-d", "-C", args.elf], capture_output=True, text=True, check=True
+        )
+        table = subprocess.run(
+            [args.objdump, "-t", args.elf], capture_output=True, text=True, check=True
+        )
+        frames = check(result.stdout, table.stdout)
+        derp_frames, derp_phases = derp_stack_frames(result.stdout)
+        reserve = cpu0_stack_reserve(table.stdout)
+        tls, init, rebind = derp_stack_budget(frames, derp_frames, derp_phases)
+        outer = watch_chain_size(frames) + sum(
+            derp_frames[name] for name in (TUNNEL_POLL, DERP_ROUTE, DERP_POLL)
+        )
+        standby = standby_stack_budget(
+            result.stdout, outer, required=args.require_standby, symbol_table=table.stdout
+        )
+        map_https = map_https_stack_budget(result.stdout, table.stdout) if args.require_control_map else {}
+    except subprocess.CalledProcessError as error:
+        print(error.stderr.strip() or str(error), file=sys.stderr)
+        return 1
+    except (OSError, ValueError, RecursionError) as error:
+        print(error, file=sys.stderr)
+        return 1
+    service = [frame for name, frame in frames.items() if name.startswith(SERVICE_PREFIXES)]
+    print(f"Checked {len(service)} service poll frames. Largest is {max(service)} bytes (limit {MAX_FRAME}).")
+    print(f"Wi-Fi watch poll chain is {watch_chain_size(frames)} bytes (limit {MAX_WATCH_CHAIN}).")
+    print(
+        f"CPU0 reserve {reserve} bytes. DERP poll {derp_frames[DERP_POLL]} bytes. "
+        f"Estimated DERP TLS {tls}, WireGuard init {init}, and rebind {rebind} bytes."
+    )
+    if standby:
+        estimates = ", ".join(f"{phase} {size}" for phase, size in standby.items())
+        print(f"Linked route estimates in bytes: {estimates}.")
+    if map_https:
+        estimates = ", ".join(f"{phase} {size}" for phase, size in map_https.items())
+        print(f"Linked control map HTTPS estimates in bytes: {estimates}.")
+    budget = max(tls, init, rebind, *standby.values(), *map_https.values()) + STACK_MARGIN
+    if budget > reserve:
+        print(f"CPU0 stack requires {budget} bytes including margin, has {reserve}.", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

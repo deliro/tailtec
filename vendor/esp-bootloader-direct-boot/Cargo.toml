@@ -1,0 +1,19 @@
+[package]
+name = "esp-bootloader-direct-boot"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+description = "Boot ESP32-S3 esp-hal applications directly from the ROM"
+repository = "https://github.com/esp-rs/esp-hal"
+license = "MIT OR Apache-2.0"
+
+[lib]
+bench = false
+test = false
+
+[dependencies]
+esp-hal = { version = "=1.2.2", default-features = false, features = ["requires-unstable"] }
+esp-rom-sys = "=0.1.5"
+
+[features]
+esp32s3 = ["esp-hal/esp32s3", "esp-rom-sys/esp32s3"]

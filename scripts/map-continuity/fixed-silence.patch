@@ -1,0 +1,53 @@
+--- a/firmware/src/control/noise/map.rs
++++ b/firmware/src/control/noise/map.rs
+@@ -1,3 +1,7 @@
++use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
++
++static TEST_SILENCE_USED: AtomicBool = AtomicBool::new(false);
++
+ use embassy_net::Stack;
+ use embassy_time::{Duration, Instant, Timer, with_deadline, with_timeout};
+ use embedded_io_async::{ErrorKind, Read, Write};
+@@ -333,8 +337,9 @@
+     .map_err(|_| "map timeout")?
+     .map_err(map_http2_error)?;
+     let mut initial = true;
++    let mut silence = false;
+     loop {
+-        let result = with_deadline(read_until, read_update(&mut stream)).await;
++        let result = with_deadline(read_until, read_update_or_silence(&mut stream, silence)).await;
+         let now = Instant::now();
+         if cutoff.is_some_and(|deadline| now >= deadline) {
+             return Err("map stale");
+@@ -364,6 +369,13 @@
+             let watch_initial = initial && !replacing;
+             if keepalive {
+                 esp_println::println!("TAILTEC MAP KEEPALIVE");
++                if matches!(run.mode, MapMode::Autonomous { .. })
++                    && crate::network_status::snapshot().path.is_some()
++                    && !TEST_SILENCE_USED.swap(true, Relaxed)
++                {
++                    silence = true;
++                    esp_println::println!("TAILTEC MAP TEST SILENCE START");
++                }
+             } else {
+                 run.live
+                     .with_snapshot(|map| {
+@@ -392,6 +404,17 @@
+     }
+ }
+ 
++async fn read_update_or_silence(
++    stream: &mut http2::MapStream<'_, impl Read<Error = ErrorKind> + Write>,
++    silence: bool,
++) -> Result<(MapUpdate, usize), &'static str> {
++    if silence {
++        core::future::pending().await
++    } else {
++        read_update(stream).await
++    }
++}
++
+ async fn read_update(
+     stream: &mut http2::MapStream<'_, impl Read<Error = ErrorKind> + Write>,
+ ) -> Result<(MapUpdate, usize), &'static str> {

@@ -1,0 +1,37 @@
+# Local tooling and build products
+.tools/
+target/
+__pycache__/
+*.py[cod]
+.venv/
+node_modules/
+.DS_Store
+
+# Private work notes and bench output
+.scratch/
+/artifacts/
+/backups/
+/captures/
+/journals/
+/measurements/
+/reports/
+/snapshots/
+*.jsonl
+*.log
+*.pcap*
+*.har
+*.png
+*.pgm
+*.elf
+
+# Device images, backups, and credentials
+*.bin
+*.dump
+backup.json
+*.key
+*.pem
+*.p12
+*.pfx
+.env
+.env.*
+tailtec-login*.txt

@@ -1,0 +1,117 @@
+--- a/firmware/src/control/noise/map.rs
++++ b/firmware/src/control/noise/map.rs
+@@ -1,3 +1,7 @@
++use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
++
++static TEST_TRANSPORT_ABORTED: AtomicBool = AtomicBool::new(false);
++
+ use embassy_net::Stack;
+ use embassy_time::{Duration, Instant, Timer, with_deadline, with_timeout};
+ use embedded_io_async::{ErrorKind, Read, Write};
+@@ -8,7 +12,10 @@
+     registration::node_key_text,
+ };
+ 
+-use super::{HOST, Operation, Outcome, check, connect_and_upgrade, http2_error};
++use super::{
++    DiagnosticMapTransport, HOST, Operation, Outcome, Session, check, connect_and_upgrade,
++    http2_error,
++};
+ use crate::{
+     control::{
+         backend_log_id,
+@@ -305,7 +312,7 @@
+ }
+ 
+ pub(super) async fn submit(
+-    session: &mut (impl Read<Error = ErrorKind> + Write),
++    session: &mut Session<'_, impl Read + Write + DiagnosticMapTransport>,
+     run: &MapRun<'_>,
+     started: &mut bool,
+ ) -> Result<(), &'static str> {
+@@ -364,6 +371,16 @@
+             let watch_initial = initial && !replacing;
+             if keepalive {
+                 esp_println::println!("TAILTEC MAP KEEPALIVE");
++                let status = crate::network_status::snapshot();
++                if matches!(run.mode, MapMode::Autonomous { .. })
++                    && status.path.is_some()
++                    && status.socks_active >= status.socks_capacity.saturating_sub(1)
++                    && !TEST_TRANSPORT_ABORTED.load(Relaxed)
++                    && stream.transport_mut_for_test().abort_map_transport().await
++                {
++                    TEST_TRANSPORT_ABORTED.store(true, Relaxed);
++                    esp_println::println!("TAILTEC MAP TEST TRANSPORT ABORT");
++                }
+             } else {
+                 run.live
+                     .with_snapshot(|map| {
+--- a/firmware/src/control/noise.rs
++++ b/firmware/src/control/noise.rs
+@@ -275,8 +275,27 @@
+     exchange.poll(cx)
+ }
+ 
++trait DiagnosticMapTransport {
++    async fn abort_map_transport(&mut self) -> bool;
++}
++
++impl DiagnosticMapTransport for TcpSocket<'_> {
++    async fn abort_map_transport(&mut self) -> bool {
++        self.abort();
++        let _ = with_timeout(Duration::from_secs(2), self.flush()).await;
++        true
++    }
++}
++
++impl DiagnosticMapTransport for Connection<'_, '_> {
++    async fn abort_map_transport(&mut self) -> bool {
++        // The raw socket is owned by the TLS connection in this branch.
++        false
++    }
++}
++
+ async fn exchange(
+-    connection: &mut (impl Read + Write),
++    connection: &mut (impl Read + Write + DiagnosticMapTransport),
+     deadline: Instant,
+     machine_key: &[u8; 32],
+     control_key: &[u8; 32],
+--- a/firmware/src/control/noise/stream.rs
++++ b/firmware/src/control/noise/stream.rs
+@@ -5,7 +5,7 @@
+     HEADER_LEN, MAX_RECORD_LEN, MAX_RECORD_PLAINTEXT, Transport, record_len,
+ };
+ 
+-use super::{MAX_HTTP_RESPONSE, write_http};
++use super::{DiagnosticMapTransport, MAX_HTTP_RESPONSE, write_http};
+ 
+ pub(super) const UPGRADE: &str = "tailscale-control-protocol";
+ 
+@@ -225,6 +225,12 @@
+     }
+ }
+ 
++impl<T: DiagnosticMapTransport> Session<'_, T> {
++    pub(super) async fn abort_map_transport(&mut self) -> bool {
++        self.connection.abort_map_transport().await
++    }
++}
++
+ impl<T> ErrorType for Session<'_, T> {
+     type Error = ErrorKind;
+ }
+--- a/core/src/http2.rs
++++ b/core/src/http2.rs
+@@ -185,6 +185,11 @@
+ pub struct MapStream<'a, T>(Response<'a, T>);
+ 
+ impl<T: Read + Write> MapStream<'_, T> {
++    /// Access the transport in the one-shot physical test image.
++    pub fn transport_mut_for_test(&mut self) -> &mut T {
++        self.0.connection.io
++    }
++
+     /// Read the next HTTP body bytes into a nonempty buffer. A zero result
+     /// indicates HTTP `END_STREAM`. An empty buffer returns immediately.
+     ///

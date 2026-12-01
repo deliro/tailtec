@@ -1,0 +1,43 @@
+[package]
+name = "tailtec-firmware"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+allocator-api2 = { version = "=0.3.1", default-features = false, features = ["alloc"] }
+base64ct = "=1.8.3"
+crc = "=3.4.0"
+critical-section = "=1.2.0"
+embassy-net = { version = "=0.9.1", features = ["dhcpv4", "dns", "medium-ethernet", "medium-ip", "tcp", "udp"] }
+embassy-futures = "=0.1.2"
+embassy-sync = "=0.8.0"
+esp-alloc = { version = "=0.11.0", features = ["esp32s3", "internal-heap-stats"] }
+esp-rtos = { version = "=0.4.0", features = ["esp32s3", "esp-radio", "esp-alloc", "embassy", "rtos-trace"] }
+esp-radio = { version = "=1.0.0-beta.1", features = ["esp32s3", "unstable", "wifi"] }
+embassy-executor = "0.10"
+embassy-time = "=0.5.1"
+# Scoped network runners use wakers that are independent of the Embassy task.
+embassy-time-queue-utils = { version = "=0.3.2", features = ["generic-queue-16"] }
+embedded-io-async = "=0.7.0"
+embedded-tls = { version = "=0.19.0", default-features = false, features = ["p384"] }
+esp-hal = { version = "=1.2.2", features = ["esp32s3", "unstable"] }
+esp-bootloader-direct-boot = { path = "../vendor/esp-bootloader-direct-boot", features = ["esp32s3"] }
+esp-println = { version = "=0.18.0", default-features = false, features = ["esp32s3", "uart"] }
+esp-storage = { version = "=0.10.0", features = ["esp32s3"] }
+heapless = "=0.9.4"
+httparse = { version = "=1.10.1", default-features = false }
+p256 = { version = "=0.13.2", default-features = false, features = ["ecdsa"] }
+p384 = { version = "=0.13.1", default-features = false, features = ["ecdsa"] }
+rsa = { version = "=0.9.10", default-features = false, features = ["sha2"] }
+rtos-trace = "=0.2.0"
+rustls-pki-types = { version = "=1.16.0", default-features = false }
+rustls-webpki = { version = "=0.103.17", default-features = false }
+ssd1306 = { version = "=0.10.0", default-features = false, features = ["async"] }
+embedded-graphics = "=0.8.2"
+tailtec-core = { path = "../core" }
+x25519-dalek = { version = "=2.0.1", default-features = false, features = ["static_secrets", "zeroize"] }
+static_cell = "=2.1.1"
+zeroize = { version = "=1.9.2", default-features = false }
+
+[lints]
+workspace = true
