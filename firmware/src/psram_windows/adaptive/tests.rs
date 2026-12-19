@@ -14,6 +14,7 @@ use std::{
 
 use embassy_futures::join::join;
 use embassy_net::{Config, Ipv4Cidr, StackResources, StaticConfigV4, tcp::TcpSocket};
+use static_cell::ConstStaticCell;
 use tailtec_core::virtual_ip::{TunnelPort, VirtualIp};
 
 use super::{
@@ -27,14 +28,16 @@ const PORT: u16 = 4321;
 
 #[test]
 fn return_rejects_storage_with_wrong_size_or_outside_the_bank() {
-    let mut bank = Bank::new(vec![0; BYTES].leak().try_into().unwrap());
+    static BANK_STORAGE: ConstStaticCell<[u8; BYTES]> = ConstStaticCell::new([0; BYTES]);
+    static FOREIGN: ConstStaticCell<[u8; BLOCK_BYTES]> = ConstStaticCell::new([0; BLOCK_BYTES]);
+    let mut bank = Bank::new(BANK_STORAGE.take());
     let block = bank.take().unwrap();
     let partial = block
         .storage
         .get_mut(..BLOCK_BYTES.saturating_sub(1))
         .unwrap();
     assert!(bank.parse_returned(partial).is_none());
-    assert!(bank.parse_returned(vec![0; BLOCK_BYTES].leak()).is_none());
+    assert!(bank.parse_returned(FOREIGN.take()).is_none());
 }
 
 #[derive(Default)]
@@ -50,12 +53,13 @@ impl Wake for ReturnWake {
 
 #[test]
 fn saturated_bank_recycles_cleared_blocks_after_refusal_release_and_drop() {
+    static BANK_STORAGE: ConstStaticCell<[u8; BYTES]> = ConstStaticCell::new([0xa5; BYTES]);
     assert!(!available());
     assert!(take().is_none());
     assert_eq!(snapshot().blocks, 0);
 
-    // Poison this fixture to verify that each physical return clears its block.
-    initialize(vec![0xa5; BYTES].leak().try_into().unwrap()).unwrap();
+    // The poisoned fixture verifies that each physical return clears its block.
+    initialize(BANK_STORAGE.take()).unwrap();
 
     let mut leases = (0..BLOCKS).map(|_| take().unwrap()).collect::<Vec<_>>();
     let mut ids = leases
