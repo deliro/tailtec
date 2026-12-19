@@ -20,7 +20,7 @@ pub const CAPACITY: usize = if cfg!(feature = "xiao-psram-adaptive-cap64") {
     32
 };
 pub const EXTRA_LANES: usize = CAPACITY - SOCKS_CAPACITY as usize;
-pub type StationResources = StackResources<{ 5 + CAPACITY }>;
+pub type StationResources = StackResources<{ 6 + CAPACITY }>;
 pub type OverlayResources = StackResources<{ 1 + CAPACITY + crate::tunnel_bench::ADMIN_SOCKETS }>;
 
 pub const LANE_BYTES: usize = 4096;

@@ -3,6 +3,8 @@ pub mod direct;
 pub mod map;
 pub mod noise;
 mod tls;
+
+pub use tls::has_rsa_headroom_for;
 pub mod tunnel;
 
 use embassy_net::{IpAddress, Stack, dns::DnsQueryType, tcp::TcpSocket};

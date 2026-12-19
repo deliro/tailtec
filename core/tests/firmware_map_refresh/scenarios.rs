@@ -1,6 +1,9 @@
+#[path = "../../../firmware/src/control/direct/time.rs"]
+mod direct_time;
+
 use core::task::Poll;
 
-use embassy_time::{Duration, MockDriver};
+use embassy_time::{Duration, Instant, MockDriver};
 use embedded_io_async::ErrorKind;
 use tailtec_core::{
     netmap::{IpPrefix, MapSnapshot, MapUpdate, Node},
@@ -8,8 +11,9 @@ use tailtec_core::{
 };
 
 use crate::fixture::{
-    FIXTURE, KEEPALIVE, LOCAL, MapMode, NODE_KEY, advance, attempts, closed, connect, control,
-    full, full_with_self, own_only, ping, receive, route, run, run_with_mode, setup_failure,
+    CLOCK, FIXTURE, KEEPALIVE, LOCAL, MapMode, NODE_KEY, advance, attempts, closed, connect,
+    control, full, full_with_dates, full_with_self, own_only, ping, receive, route, run,
+    run_with_mode, setup_failure,
 };
 
 #[test]
@@ -258,6 +262,102 @@ fn self_key_expiry_keeps_its_earlier_deadline() {
             assert_eq!(advance(future.as_mut(), 40), Poll::Ready(Err("map stale")));
             assert!(!live.is_available());
             assert_eq!(attempts(), [(0, false)]);
+        },
+    );
+}
+
+#[test]
+fn new_clock_preserves_the_live_map_and_is_used_for_the_next_tls_session() {
+    run_with_mode(
+        MapMode::Autonomous { prefer_tls: true },
+        [
+            connect(0, &[0x88], [receive(1, &full()), receive(55, KEEPALIVE)]),
+            connect(130, &[0x88], [receive(131, &full())]),
+        ],
+        |mut future, live| {
+            let start = Instant::now();
+            live.refresh_clock(
+                (CLOCK, start),
+                start.saturating_add(Duration::from_secs(30)),
+            );
+            for time in [0, 1, 20] {
+                assert_eq!(advance(future.as_mut(), time), Poll::Pending);
+            }
+            let refreshed = (CLOCK.saturating_add(21), Instant::now());
+            live.refresh_clock(refreshed, start.saturating_add(Duration::from_secs(200)));
+            for time in [30, 55, 129, 130, 131] {
+                assert_eq!(advance(future.as_mut(), time), Poll::Pending);
+                assert!(route(live));
+            }
+            assert_eq!(attempts(), [(0, true), (130, true)]);
+            assert_eq!(
+                FIXTURE.with_borrow(|fixture| fixture.tls_clocks.clone()),
+                [(CLOCK, start), refreshed]
+            );
+        },
+    );
+}
+
+#[test]
+fn new_clock_tightens_key_expiry_without_waiting_for_a_map_update() {
+    run(
+        [connect(
+            0,
+            &[0x88],
+            [receive(
+                1,
+                &full_with_self(r#","KeyExpiry":"2016-03-26T22:51:56Z""#),
+            )],
+        )],
+        |mut future, live| {
+            assert_eq!(advance(future.as_mut(), 0), Poll::Pending);
+            assert_eq!(advance(future.as_mut(), 1), Poll::Pending);
+            let now = Instant::now();
+            live.refresh_clock(
+                (CLOCK.saturating_add(35), now),
+                now.saturating_add(Duration::from_secs(120)),
+            );
+            assert_eq!(advance(future.as_mut(), 5), Poll::Pending);
+            assert!(route(live));
+            assert_eq!(advance(future.as_mut(), 6), Poll::Pending);
+            assert!(!route(live));
+        },
+    );
+}
+
+#[test]
+fn direct_peer_policy_follows_forward_and_backward_authenticated_time_corrections() {
+    let expires = r#","User":7,"Online":true,"KeyExpiry":"2016-03-26T22:51:56Z""#;
+    run(
+        [connect(
+            0,
+            &[0x88],
+            [receive(1, &full_with_dates(r#","User":7"#, expires))],
+        )],
+        |mut future, live| {
+            let start = Instant::now();
+            for time in [0, 1, 25] {
+                assert_eq!(advance(future.as_mut(), time), Poll::Pending);
+            }
+            let initial = (CLOCK, start);
+            let cap = start.saturating_add(Duration::from_secs(120));
+            let peer = core::net::Ipv4Addr::new(100, 64, 0, 2);
+            let permitted = || {
+                let now = live.clock(initial, direct_time::clock).unix_secs;
+                live.with_snapshot(|map| map.permits_tcp_from(peer, LOCAL, 1080, now)) == Some(true)
+            };
+            assert!(permitted());
+            let eligible = live.service_generation().unwrap();
+            live.refresh_clock((CLOCK.saturating_add(45), Instant::now()), cap);
+            assert!(!permitted());
+            let without_peer = live.service_generation().unwrap();
+            assert_ne!(without_peer, eligible);
+            assert_eq!(advance(future.as_mut(), 45), Poll::Pending);
+            live.refresh_clock((CLOCK.saturating_add(35), Instant::now()), cap);
+            assert!(permitted());
+            assert_ne!(live.service_generation(), Some(without_peer));
+            assert_eq!(advance(future.as_mut(), 50), Poll::Pending);
+            assert!(!permitted());
         },
     );
 }

@@ -110,6 +110,9 @@ pub mod control {
                 fixture
                     .attempts
                     .push((Instant::now().as_secs(), tls.is_some()));
+                if let Some(anchor) = tls {
+                    fixture.tls_clocks.push(anchor);
+                }
                 fixture
                     .connections
                     .pop_front()
@@ -209,6 +212,7 @@ pub struct Connection {
 pub struct Fixture {
     connections: VecDeque<Connection>,
     attempts: Vec<Transcript>,
+    pub tls_clocks: Vec<(u64, Instant)>,
     pub key_fetches: usize,
     pub submissions: usize,
 }
@@ -221,10 +225,14 @@ pub fn full() -> String {
 }
 
 pub fn full_with_self(extra: &str) -> String {
+    full_with_dates(extra, "")
+}
+
+pub fn full_with_dates(own: &str, peer: &str) -> String {
     let own_key = node_key_text(&NODE_KEY).unwrap();
     let peer_key = node_key_text(&[2; 32]).unwrap();
     format!(
-        r#"{{"Node":{{"ID":1,"Key":"{own_key}","Addresses":["100.64.0.1/32"]{extra}}},"Peers":[{{"ID":2,"Key":"{peer_key}","Addresses":["100.64.0.2/32"]}}],"PacketFilter":[{{"SrcIPs":["100.64.0.2"],"DstPorts":[{{"IP":"100.64.0.1","Ports":{{"First":1080,"Last":1080}}}}]}}]}}"#
+        r#"{{"Node":{{"ID":1,"Key":"{own_key}","Addresses":["100.64.0.1/32"]{own}}},"Peers":[{{"ID":2,"Key":"{peer_key}","Addresses":["100.64.0.2/32"]{peer}}}],"PacketFilter":[{{"SrcIPs":["100.64.0.2"],"DstPorts":[{{"IP":"100.64.0.1","Ports":{{"First":1080,"Last":1080}}}}]}}]}}"#
     )
 }
 

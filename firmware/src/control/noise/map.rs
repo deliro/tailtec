@@ -111,7 +111,7 @@ async fn poll_session(
         // Re-authenticate to the same verified key while the previous map serves.
         run.live.control_key().ok_or("map stale")?
     } else {
-        let (time, received) = run.clock;
+        let (time, received) = run.live.clock_anchor(run.clock);
         let key = check(stack, time, received)
             .await
             .map_err(|_| "key")?
@@ -122,7 +122,7 @@ async fn poll_session(
     let mut started = false;
     let outcome = match connect_and_upgrade(
         stack,
-        prefer_tls.then_some(run.clock),
+        prefer_tls.then(|| run.live.clock_anchor(run.clock)),
         machine_key,
         control_key,
         Operation::Map(run, &mut started),
@@ -135,7 +135,7 @@ async fn poll_session(
             *prefer_tls = !*prefer_tls;
             connect_and_upgrade(
                 stack,
-                prefer_tls.then_some(run.clock),
+                prefer_tls.then(|| run.live.clock_anchor(run.clock)),
                 machine_key,
                 control_key,
                 Operation::Map(run, &mut started),
@@ -210,7 +210,8 @@ pub async fn publish_local_network(
     };
     let machine_key = identity.machine_private_key();
     let began = Instant::now();
-    for tls in [None, Some(clock)] {
+    for tls in [false, true] {
+        let tls = tls.then(|| live.clock_anchor(clock));
         let mut started = false;
         let result = connect_and_upgrade(
             stack,

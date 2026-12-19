@@ -752,7 +752,7 @@ impl RelayProbe<'_> {
         config: tunnel::Config<'_>,
         wire: &'output mut [u8],
     ) -> Result<PollOutput<'output>, &'static str> {
-        let now = super::clock(config.time.0, config.time.1);
+        let now = config.live.clock(config.time, super::clock);
         config
             .live
             .with_snapshot(|map| self.peer.poll(map, now, wire, &mut HardwareEntropy))

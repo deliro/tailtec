@@ -226,20 +226,29 @@ impl TlsVerifier<Aes128GcmSha256> for ServerVerifier<'_> {
     }
 }
 
-fn require_rsa_memory(phase: &str) -> Result<(), TlsError> {
-    // num-bigint-dig RSA verification precomputes 16 Montgomery values, each
-    // reserving twice the modulus size. A 4096-bit key alone needs 16 KiB
-    // for the table, plus space for operands, conversions and scratch.
-    const RSA_HEADROOM: usize = 24 * 1024;
-    crate::memory::report(phase);
-    let heap = esp_alloc::HEAP.stats();
-    let most_free_in_one_region = heap
+// num-bigint-dig RSA verification precomputes 16 Montgomery values, each
+// reserving twice the modulus size. A 4096-bit key alone needs 16 KiB
+// for the table, plus space for operands, conversions and scratch.
+const RSA_HEADROOM: usize = 24 * 1024;
+
+fn largest_region_free() -> usize {
+    esp_alloc::HEAP
+        .stats()
         .region_stats
         .iter()
         .flatten()
         .map(|region| region.free)
         .max()
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+pub fn has_rsa_headroom_for(bytes: usize) -> bool {
+    largest_region_free() >= RSA_HEADROOM.saturating_add(bytes)
+}
+
+fn require_rsa_memory(phase: &str) -> Result<(), TlsError> {
+    crate::memory::report(phase);
+    let most_free_in_one_region = largest_region_free();
     if most_free_in_one_region < RSA_HEADROOM {
         esp_println::println!(
             "TAILTEC TLS RSA MEMORY phase={} largest_region_free={}",

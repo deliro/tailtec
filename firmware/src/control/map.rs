@@ -14,8 +14,15 @@ enum StreamUpdate {
     Replacement,
 }
 
+#[derive(Clone, Copy)]
+struct AuthenticatedClock {
+    anchor: (u64, Instant),
+    expires: Instant,
+}
+
 pub struct LiveMap {
     snapshot: RefCell<MapSnapshot>,
+    clock: Cell<Option<AuthenticatedClock>>,
     valid_until: Cell<Option<Instant>>,
     received_initial: Cell<Option<Instant>>,
     received_self: Cell<Option<Instant>>,
@@ -29,6 +36,7 @@ impl LiveMap {
     pub const fn new() -> Self {
         Self {
             snapshot: RefCell::new(MapSnapshot::new()),
+            clock: Cell::new(None),
             valid_until: Cell::new(None),
             received_initial: Cell::new(None),
             received_self: Cell::new(None),
@@ -56,8 +64,8 @@ impl LiveMap {
     }
 
     pub fn is_available(&self) -> bool {
-        self.deadline()
-            .is_some_and(|deadline| Instant::now() < deadline)
+        let now = Instant::now();
+        !self.clock_expired(now) && self.deadline().is_some_and(|deadline| now < deadline)
     }
 
     pub(crate) fn remaining_at(&self, now: Instant) -> Option<Duration> {
@@ -87,12 +95,59 @@ impl LiveMap {
     }
 
     pub fn stop(&self, retain: bool) {
+        self.clock.set(None);
         self.valid_until.set(None);
         self.received_initial.set(None);
         self.received_self.set(None);
         self.control_key.set(None);
         if !retain && let Ok(mut snapshot) = self.snapshot.try_borrow_mut() {
             snapshot.invalidate();
+        }
+    }
+
+    pub fn clock_anchor(&self, initial: (u64, Instant)) -> (u64, Instant) {
+        self.clock.get().map_or(initial, |clock| clock.anchor)
+    }
+
+    pub fn clock<T>(&self, initial: (u64, Instant), project: impl FnOnce(u64, Instant) -> T) -> T {
+        let (unix, received) = self.clock_anchor(initial);
+        project(unix, received)
+    }
+
+    fn clock_expired(&self, now: Instant) -> bool {
+        self.clock.get().is_some_and(|clock| now >= clock.expires)
+    }
+
+    pub fn refresh_clock(&self, anchor: (u64, Instant), expires: Instant) {
+        self.clock.set(Some(AuthenticatedClock { anchor, expires }));
+        let Some(deadline) = self.deadline() else {
+            return;
+        };
+        let Ok(map) = self.snapshot.try_borrow() else {
+            self.valid_until.set(None);
+            return;
+        };
+        if let Some(expiry) = map.node().and_then(|node| node.key_expiry) {
+            // Authentication time may tighten the key cutoff. Only a map update
+            // can renew the map watchdog or extend the previous cutoff.
+            self.valid_until
+                .set(key_deadline(expiry, anchor).map(|key| key.min(deadline)));
+        }
+        self.refresh_services(&map, anchor, Instant::now());
+    }
+
+    fn refresh_services(
+        &self,
+        snapshot: &MapSnapshot,
+        (unix_secs, received): (u64, Instant),
+        now: Instant,
+    ) {
+        let current_unix =
+            unix_secs.saturating_add(now.saturating_duration_since(received).as_secs());
+        let service_peers = snapshot.owner_tcp_standby_fingerprint(SOCKS_PORT, current_unix);
+        if self.service_peers.replace(service_peers) != service_peers {
+            self.service_generation
+                .set(self.service_generation.get().wrapping_add(1));
         }
     }
 
@@ -169,17 +224,13 @@ impl LiveMap {
         };
         // Validate the cutoff at commit time as applying a full map takes time.
         let now = Instant::now();
-        if previous_deadline.is_some_and(|deadline| now >= deadline) {
+        if self.clock_expired(now) || previous_deadline.is_some_and(|deadline| now >= deadline) {
             return Err("map stale");
         }
-        let (unix_secs, received) = clock;
+        let anchor = self.clock_anchor(clock);
         let expiry = node
             .key_expiry
-            .map(|expiry| {
-                Duration::try_from_secs(expiry.saturating_sub(unix_secs))
-                    .and_then(|elapsed| received.checked_add(elapsed))
-                    .ok_or("time")
-            })
+            .map(|expiry| key_deadline(expiry, anchor).ok_or("time"))
             .transpose()?;
         if node.expired || expiry.is_some_and(|deadline| deadline <= now) {
             return Err("map expired");
@@ -195,16 +246,15 @@ impl LiveMap {
         if has_self {
             self.received_self.set(Some(now));
         }
-        let current_unix =
-            unix_secs.saturating_add(now.saturating_duration_since(received).as_secs());
-        let service_peers = snapshot.owner_tcp_standby_fingerprint(SOCKS_PORT, current_unix);
-        if self.service_peers.replace(service_peers) != service_peers {
-            self.service_generation
-                .set(self.service_generation.get().wrapping_add(1));
-        }
+        self.refresh_services(&snapshot, anchor, now);
         self.valid_until.set(Some(deadline));
         Ok(Some(deadline))
     }
+}
+
+fn key_deadline(expiry: u64, (unix_secs, received): (u64, Instant)) -> Option<Instant> {
+    Duration::try_from_secs(expiry.saturating_sub(unix_secs))
+        .and_then(|elapsed| received.checked_add(elapsed))
 }
 
 pub const fn map_error(error: MapError) -> &'static str {

@@ -376,6 +376,45 @@ class WifiRecoveryTests(unittest.TestCase):
             self.budget()
 
 
+class ClockRefreshTests(unittest.TestCase):
+    def setUp(self):
+        links = (checker.WIFI_XIAO, checker.WIFI_POLLS["serve"],
+                 checker.WIFI_POLLS["watch_map"], checker.CLOCK_WATCH)
+        self.calls = {parent: [child] for parent, child in zip(links, links[1:])}
+        self.calls[checker.CLOCK_WATCH] = [checker.CLOCK_ALLOCATE, checker.CLOCK_FETCH]
+        self.calls[checker.CLOCK_FETCH] = [checker.CLOCK_VALIDATE]
+        self.frames = dict.fromkeys((*links, checker.CLOCK_ALLOCATE, checker.CLOCK_FETCH), 32)
+        self.frames[checker.CLOCK_VALIDATE] = 128
+        self.frames[checker.CLOCK_ALLOCATE] = 96
+
+    def test_outlined_allocator_and_poll_are_separate_branches(self):
+        disassembly = linked_disassembly(self.frames, self.calls)
+        self.assertEqual(checker.clock_refresh_stack_budget(disassembly, ""), 288)
+
+    def test_boxed_fetch_counts_the_indirect_poll(self):
+        self.calls[checker.CLOCK_WATCH].remove(checker.CLOCK_FETCH)
+        extra = {checker.CLOCK_WATCH: ("42000309: 000000 callx8 a8",)}
+        disassembly = linked_disassembly(self.frames, self.calls, extra=extra)
+        self.assertEqual(checker.clock_refresh_stack_budget(disassembly, ""), 288)
+        self.calls[checker.CLOCK_WATCH].remove(checker.CLOCK_ALLOCATE)
+        unlinked = linked_disassembly(self.frames, self.calls, extra=extra)
+        with self.assertRaisesRegex(ValueError, "clock refresh path"):
+            checker.clock_refresh_stack_budget(unlinked, "")
+
+    def test_inlined_fetch_and_allocator_are_charged_to_the_watcher(self):
+        del self.frames[checker.CLOCK_ALLOCATE], self.frames[checker.CLOCK_FETCH]
+        del self.calls[checker.CLOCK_FETCH]
+        self.calls[checker.CLOCK_WATCH] = [checker.CLOCK_VALIDATE]
+        self.frames[checker.CLOCK_WATCH] = 512
+        disassembly = linked_disassembly(self.frames, self.calls)
+        self.assertEqual(checker.clock_refresh_stack_budget(disassembly, ""), 736)
+
+    def test_required_audit_rejects_an_image_without_refresh(self):
+        disassembly = linked_disassembly({checker.WIFI_XIAO: 32}, {})
+        with self.assertRaisesRegex(ValueError, "missing linked authenticated clock refresh"):
+            checker.clock_refresh_stack_budget(disassembly, "", required=True)
+
+
 class MapHttpsTests(unittest.TestCase):
     def setUp(self):
         self.frames = {

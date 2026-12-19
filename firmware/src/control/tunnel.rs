@@ -148,7 +148,7 @@ pub async fn serve(config: Config<'_>, mut packets: TunnelPort<'_>) -> Result<()
     if config.service_port == 0 {
         return Err("TCP tunnel port");
     }
-    let now = clock(config.time.0, config.time.1);
+    let now = config.live.clock(config.time, clock);
     let peer_key = config
         .live
         .with_snapshot(|map| {
@@ -202,7 +202,7 @@ impl Config<'_> {
     }
 
     fn check_selected(self) -> Result<(), &'static str> {
-        let now = clock(self.time.0, self.time.1).unix_secs;
+        let now = self.live.clock(self.time, clock).unix_secs;
         let key = self
             .live
             .with_snapshot(|map| map.peer_for_ipv4(self.selected(), now).map(|peer| peer.key))
@@ -219,7 +219,7 @@ impl Config<'_> {
     }
 
     fn check_key(self, key: &[u8; 32]) -> Result<(), &'static str> {
-        let now = clock(self.time.0, self.time.1);
+        let now = self.live.clock(self.time, clock);
         self.live
             .with_snapshot(|map| {
                 if map.local_ipv4(now.unix_secs) != Some(self.local_ip)
@@ -280,7 +280,7 @@ impl Config<'_> {
         wire: &'a mut [u8],
     ) -> Result<Option<Encapsulated<'a>>, &'static str> {
         // There is no await between the policy lookup and encapsulation.
-        let now = clock(self.time.0, self.time.1);
+        let now = self.live.clock(self.time, clock);
         self.live
             .with_snapshot(|map| {
                 if !peer.is_current(map, now) {

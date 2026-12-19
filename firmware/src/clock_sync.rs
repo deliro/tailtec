@@ -1,3 +1,6 @@
+use core::pin::Pin;
+
+use allocator_api2::boxed::Box;
 use base64ct::{Base64, Encoding};
 use embassy_net::{
     IpEndpoint, Stack,
@@ -11,6 +14,9 @@ use esp_hal::rng::Trng;
 use tailtec_core::roughtime::{
     self, FRAME_BYTES, NONCE_BYTES, PACKET_BYTES, Profile, Sample, TimeQuorum,
 };
+
+type FetchResult = Result<(u64, Instant), &'static str>;
+type LiveProbe<F> = Pin<Box<F, esp_alloc::InternalMemory>>;
 
 const WAIT: Duration = Duration::from_millis(roughtime::MAX_ROUND_TRIP_MILLIS);
 
@@ -77,7 +83,7 @@ struct Measurement {
     received: Instant,
 }
 
-pub async fn fetch(stack: Stack<'_>) -> Result<(u64, Instant), &'static str> {
+pub async fn fetch(stack: Stack<'_>) -> FetchResult {
     let mut quorum = TimeQuorum::<{ SERVERS.len() }>::default();
     for server in &SERVERS {
         let mut key = [0; 32];
@@ -101,6 +107,25 @@ pub async fn fetch(stack: Stack<'_>) -> Result<(u64, Instant), &'static str> {
         .estimate(now.as_millis(), 2)
         .map(|unix| (unix, now))
         .ok_or("Roughtime quorum unavailable")
+}
+
+pub async fn fetch_live(stack: Stack<'_>) -> FetchResult {
+    allocate_live_probe(stack)?.await
+}
+
+// The startup fetch keeps its scratch in the station's startup future. The
+// live fetch only borrows heap while running alongside the map and proxy.
+#[inline(never)]
+fn allocate_live_probe(
+    stack: Stack<'_>,
+) -> Result<LiveProbe<impl Future<Output = FetchResult>>, &'static str> {
+    let probe = fetch(stack);
+    if !crate::control::has_rsa_headroom_for(core::mem::size_of_val(&probe)) {
+        return Err("Roughtime refresh memory");
+    }
+    let probe = Box::try_new_in(probe, esp_alloc::InternalMemory)
+        .map_err(|_| "Roughtime refresh memory")?;
+    Ok(Box::into_pin(probe))
 }
 
 async fn probe(stack: Stack<'_>, server: &Server, key: &[u8; 32]) -> Option<Measurement> {

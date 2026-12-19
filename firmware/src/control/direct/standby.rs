@@ -147,7 +147,7 @@ impl<'a> Standby<'a> {
         disco: &Channel,
         source: SocketAddrV4,
     ) -> bool {
-        let now = super::clock(config.time.0, config.time.1).unix_secs;
+        let now = config.live.clock(config.time, super::clock).unix_secs;
         valid_endpoint(&source)
             && config.check(peer).is_ok()
             && config.live.with_snapshot(|map| {
@@ -207,7 +207,7 @@ impl<'a> Standby<'a> {
         {
             return Some(target);
         }
-        let now = super::clock(config.time.0, config.time.1).unix_secs;
+        let now = config.live.clock(config.time, super::clock).unix_secs;
         config.live.with_snapshot(|map| {
             let node = map.peer_for_ipv4(peer.peer_ip(), now)?;
             if node.disco_key.as_ref() != Some(disco.remote_key()) {
@@ -324,7 +324,7 @@ impl ReceiveState {
             cookie_address: &[a, b, c, d, p1, p2],
             under_load,
         };
-        let now = super::clock(config.time.0, config.time.1);
+        let now = config.live.clock(config.time, super::clock);
         let opened = config.live.with_snapshot(|map| {
             peer.decapsulate(map, now, route, input, output, &mut HardwareEntropy)
         });

@@ -21,10 +21,10 @@ pub(super) async fn discover(
     (time, received): (u64, Instant),
 ) -> Option<SocketAddrV4> {
     let mut buffer = [0; 160];
-    let now = clock(time, received);
+    let now = live.clock((time, received), clock);
     let candidates = live.with_snapshot(|map| servers(map, peer, now))?;
     for server in candidates {
-        let now = clock(time, received);
+        let now = live.clock((time, received), clock);
         if !live.with_snapshot(|map| servers(map, peer, now).contains(&server))? {
             continue;
         }
@@ -33,7 +33,7 @@ pub(super) async fn discover(
         let request = BindingRequest::new(server, transaction);
         let result = with_timeout(WAIT, binding(socket, server, request, &mut buffer)).await;
         if let Ok(Some(endpoint)) = result {
-            let now = clock(time, received);
+            let now = live.clock((time, received), clock);
             return live
                 .with_snapshot(|map| servers(map, peer, now).contains(&server))
                 .filter(|current| *current)

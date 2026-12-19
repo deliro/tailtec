@@ -2,6 +2,7 @@ mod standby;
 mod standby_proof;
 mod stun;
 mod tcp;
+mod time;
 mod udp_rx;
 
 use core::{
@@ -41,6 +42,7 @@ use super::{
 #[cfg(feature = "xiao-psram-windows")]
 pub use standby::{BURST_BUFFER_BYTES, BURST_TX_SLOTS};
 pub use standby::{Standby, StandbyMetadata};
+pub use time::clock;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const TICK: Duration = Duration::from_millis(100);
@@ -63,20 +65,6 @@ impl EntropySource for HardwareEntropy {
         Trng::try_new().map_err(|_| EntropyError)?.read(bytes);
         Ok(())
     }
-}
-
-pub fn clock(time: u64, received: Instant) -> Now {
-    let elapsed = received.elapsed();
-    let nanos = elapsed
-        .as_micros()
-        .checked_rem(1_000_000)
-        .unwrap_or_default()
-        .saturating_mul(1000);
-    Now::new(
-        Instant::now().as_micros().saturating_mul(1000),
-        time.saturating_add(elapsed.as_secs()),
-        u32::try_from(nanos).unwrap_or_default(),
-    )
 }
 
 #[allow(
@@ -146,7 +134,7 @@ pub(super) fn init_peer(
     peer_ip: Ipv4Addr,
     peer: &mut Option<Peer>,
 ) -> Result<(), &'static str> {
-    let now = clock(time, received);
+    let now = map.clock((time, received), clock);
     map.with_snapshot(|map| Peer::init_in(peer, map, *identity.node_private_key(), peer_ip, now))
         .ok_or("direct map")?
         .map_err(|_| "direct peer")?;
@@ -342,7 +330,7 @@ impl<'a> DirectProbe<'a> {
         peer: &'a mut Peer,
         discovery: &Discovery,
     ) -> Result<Self, &'static str> {
-        let now = clock(time, received);
+        let now = map.clock((time, received), clock);
         let remote_key = map
             .with_snapshot(|map| {
                 map.peer_for_ipv4(peer.peer_ip(), now.unix_secs)
@@ -380,7 +368,7 @@ impl<'a> DirectProbe<'a> {
     }
 
     fn now(&self) -> Now {
-        clock(self.time, self.received)
+        self.map.clock((self.time, self.received), clock)
     }
 
     fn check_policy(&self) -> Result<(), &'static str> {

@@ -181,7 +181,7 @@ pub async fn probe(
     HardwareEntropy.fill(seed.as_mut()).map_err(|_| "entropy")?;
     let discovery = Discovery::new(*seed).map_err(|_| "entropy")?;
     drop(seed);
-    let now = clock(time.0, time.1);
+    let now = live.clock(time, clock);
     let mut peer = None;
     live.with_snapshot(|map| {
         Peer::init_in(&mut peer, map, *identity.node_private_key(), peer_ip, now)
@@ -285,7 +285,7 @@ async fn run_probe(
     publisher: impl PublishNetwork,
 ) -> Result<(), &'static str> {
     esp_println::println!("TAILTEC DERP START");
-    let now = clock(time.0, time.1);
+    let now = live.clock(time, clock);
     let autonomous = matches!(&goal, Goal::Tcp(config, _) if config.activity.is_some());
     let (region, peer_disco) = live
         .with_snapshot(|map| {
@@ -317,7 +317,7 @@ async fn run_probe(
     let mut frame = Frame::new();
     let mut attempts = Attempts::default();
     loop {
-        let now = clock(time.0, time.1);
+        let now = live.clock(time, clock);
         let (relay, next) = live
             .with_snapshot(|map| {
                 if !peer.is_current(map, now)
@@ -366,7 +366,7 @@ async fn run_probe(
             let mut establish = pin!(authenticate_connection(
                 connection,
                 &relay,
-                clock(time.0, time.1).unix_secs,
+                live.clock(time, clock).unix_secs,
                 identity,
                 &mut frame.body,
             ));
@@ -812,7 +812,7 @@ impl RelayProbe<'_> {
         &mut self,
         operate: impl FnOnce(&mut Peer, &MapSnapshot, tailtec_core::wireguard::Now) -> T,
     ) -> Result<T, &'static str> {
-        let now = clock(self.time.0, self.time.1);
+        let now = self.live.clock(self.time, clock);
         self.live
             .with_snapshot(|map| {
                 if !self.peer.is_current(map, now)
@@ -869,7 +869,7 @@ impl RelayProbe<'_> {
         if !(discovery || needs_session && activity.idle_since().is_some()) {
             return Ok(Admission::Ignore);
         }
-        let now = clock(config.time.0, config.time.1);
+        let now = config.live.clock(config.time, clock);
         self.live
             .with_snapshot(|map| {
                 if !self.peer.is_current(map, now) {

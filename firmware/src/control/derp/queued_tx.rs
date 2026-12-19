@@ -115,7 +115,7 @@ pub async fn serve(
         let authorized = || {
             live.revision() == Some(revision)
                 && live.with_snapshot(|map| {
-                    let now = clock(time.0, time.1).unix_secs;
+                    let now = live.clock(time, clock).unix_secs;
                     map.local_ipv4(now).is_some()
                         && recipient.is_none_or(|key| map.current_peer(key, now).is_some())
                 }) == Some(true)

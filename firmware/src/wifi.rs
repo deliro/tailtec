@@ -17,7 +17,7 @@ use embassy_net::{
     dns::DnsQueryType,
     driver::{Capabilities, Driver, HardwareAddress, LinkState},
 };
-use embassy_time::{Duration, Instant, Timer, with_deadline, with_timeout};
+use embassy_time::{Duration, Instant, Timer, with_timeout};
 use esp_hal::{
     peripherals::WIFI,
     rng::{Rng, Trng},
@@ -39,6 +39,7 @@ use tailtec_core::{
 use zeroize::Zeroizing;
 
 mod boot_storage;
+mod clock_refresh;
 #[cfg(feature = "headless-xiao")]
 mod profile_order;
 mod retry;
@@ -67,8 +68,6 @@ const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(300);
 const MAP_WATCH_DURATION: Duration = Duration::from_secs(300);
-const CLOCK_REFRESH_AGE: Duration = Duration::from_secs(12 * 60 * 60);
-const CLOCK_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 type StationCredentials<'a> = (&'a str, &'a str);
 
@@ -222,7 +221,7 @@ struct Autonomous {
     backoff: retry::ControlBackoff,
     // Reserve wake storage before the control stream starts using the heap.
     overlay_poll: RunnerPoll,
-    clock: Option<(u64, Instant)>,
+    clock: Option<clock_refresh::RefreshClock>,
     discovery: Option<Discovery>,
     prefer_tls: bool,
     failures: retry::Failures,
@@ -285,22 +284,15 @@ impl Autonomous {
     }
 
     async fn prepare_clock(&mut self, stack: Stack<'_>) -> Result<(u64, Instant), &'static str> {
-        if let Some(anchor) = self.clock
-            && anchor.1.elapsed() < CLOCK_REFRESH_AGE
+        if let Some(anchor) = self.clock.as_ref().map(clock_refresh::RefreshClock::anchor)
+            && anchor.1.elapsed() < clock_refresh::MAX_AGE
         {
             return Ok(anchor);
         }
-        match clock_sync::fetch(stack).await {
-            Ok(anchor) => {
-                self.clock = Some(anchor);
-                esp_println::println!("TAILTEC AUTO TIME OK");
-                Ok(anchor)
-            }
-            Err(error) => self
-                .clock
-                .filter(|(_, received)| received.elapsed() < CLOCK_MAX_AGE)
-                .ok_or(error),
-        }
+        let anchor = clock_sync::fetch(stack).await?;
+        self.clock = Some(clock_refresh::RefreshClock::new(anchor));
+        esp_println::println!("TAILTEC AUTO TIME OK");
+        Ok(anchor)
     }
 
     async fn prepare_request<'a>(
@@ -390,9 +382,9 @@ pub async fn check(
     };
     #[cfg(not(feature = "headless-xiao"))]
     let mac = interface.mac_address();
-    // DHCP, DNS, the live map, both transports, and the SOCKS egress sockets.
+    // DHCP, DNS, the live map, both transports, Roughtime, and SOCKS egress.
     let mut resources =
-        StackResources::<{ 5 + crate::network_status::SOCKS_CAPACITY as usize }>::new();
+        StackResources::<{ 6 + crate::network_status::SOCKS_CAPACITY as usize }>::new();
     let driver = BudgetedStation {
         interface,
         rx_left: control::direct::STATION_RX_PER_POLL,
@@ -1644,6 +1636,10 @@ struct WatchStation {
     clippy::large_stack_frames,
     reason = "Bounded control and UDP packet storage lives in one statically allocated Embassy task."
 )]
+#[allow(
+    clippy::too_many_lines,
+    reason = "The watcher owns and polls the map, peer and authenticated clock together."
+)]
 async fn watch_map(
     stack: Stack<'_>,
     rx: &mut Serial<'_>,
@@ -1656,10 +1652,11 @@ async fn watch_map(
     let state = State::Connected(station.index);
     let automatic = matches!(mode, WatchMode::Autonomous);
     let request = if automatic {
+        let mut preparing = pin!(autonomous.prepare_request(stack, identity));
         match select3(
             wait_station_down(stack),
             read_input(rx, state, services),
-            autonomous.prepare_request(stack, identity),
+            poll_fn(|cx| poll_watch(preparing.as_mut(), cx)),
         )
         .await
         {
@@ -1685,11 +1682,17 @@ async fn watch_map(
     } else {
         MapMode::Diagnostic
     };
-    let deadline = if automatic {
-        request.clock.1.saturating_add(CLOCK_MAX_AGE)
-    } else {
-        Instant::now().saturating_add(MAP_WATCH_DURATION)
-    };
+    if automatic {
+        let anchor = request.clock;
+        services
+            .map
+            .refresh_clock(anchor, anchor.1.saturating_add(clock_refresh::MAX_AGE));
+    }
+    let mut clock = pin!(watch_clock(
+        stack,
+        autonomous.clock.as_mut().filter(|_| automatic),
+        &services.map,
+    ));
     let mut map = pin!(poll_map(
         stack,
         request.clock,
@@ -1697,20 +1700,29 @@ async fn watch_map(
         &services.map,
         map_mode
     ));
+    let peer_watch = PeerWatch {
+        discovery: autonomous.discovery.as_ref().filter(|_| automatic),
+        overlay_poll: &mut autonomous.overlay_poll,
+        service_switch: &autonomous.service_switch,
+        station,
+    };
     let mut peer = pin!(probe_peer(
-        stack, identity, services, mode, request, autonomous, station,
+        stack, identity, services, mode, request, peer_watch
     ));
     let result = select4(
-        wait_station_down(stack),
+        select(
+            wait_station_down(stack),
+            poll_fn(|cx| poll_watch(clock.as_mut(), cx)),
+        ),
         read_input(rx, state, services),
-        with_deadline(deadline, poll_fn(|cx| poll_watch(map.as_mut(), cx))),
+        poll_fn(|cx| poll_watch(map.as_mut(), cx)),
         poll_fn(|cx| poll_watch(peer.as_mut(), cx)),
     )
     .await;
     let (received_map, retry_start) = finish_map(
         &services.map,
         match &result {
-            Either4::Third(Ok(Err(error))) => Some(retry::WatchFailure::Map(error)),
+            Either4::Third(Err(error)) => Some(retry::WatchFailure::Map(error)),
             Either4::Fourth(Err(PeerProbeError::Route(error))) => {
                 Some(retry::WatchFailure::Tunnel(error))
             }
@@ -1723,7 +1735,7 @@ async fn watch_map(
         network_failure: false,
     };
     match result {
-        Either4::First(()) => {
+        Either4::First(Either::First(())) => {
             if !automatic {
                 esp_println::println!("TAILTEC ERROR {} Wi-Fi", mode.label());
             }
@@ -1735,20 +1747,41 @@ async fn watch_map(
             }
             WatchEnd::Input(command)
         }
-        Either4::Third(Ok(Err(error))) | Either4::Fourth(Err(PeerProbeError::Route(error))) => {
+        Either4::Third(Err(error)) | Either4::Fourth(Err(PeerProbeError::Route(error))) => {
             watch_error(services, mode, error, received_map, retry_start)
         }
         Either4::Fourth(Err(PeerProbeError::SwitchProfile(index))) => {
             WatchEnd::SwitchServiceProfile(index)
         }
-        Either4::Third(Err(_)) if automatic => WatchEnd::RefreshTime,
-        Either4::Third(_) => {
+        Either4::First(Either::Second(())) if automatic => WatchEnd::RefreshTime,
+        Either4::First(Either::Second(())) | Either4::Third(Ok(())) => {
             if !automatic {
                 esp_println::println!("TAILTEC MAP STOPPED");
             }
             finished
         }
         Either4::Fourth(Ok(())) => finished,
+    }
+}
+
+async fn watch_clock(
+    stack: Stack<'_>,
+    clock: Option<&mut clock_refresh::RefreshClock>,
+    map: &LiveMap,
+) {
+    if let Some(clock) = clock {
+        clock
+            .maintain(
+                async || clock_sync::fetch_live(stack).await,
+                |sample| {
+                    map.refresh_clock(sample, sample.1.saturating_add(clock_refresh::MAX_AGE));
+                    esp_println::println!("TAILTEC AUTO TIME REFRESHED");
+                },
+            )
+            .await;
+        esp_println::println!("TAILTEC AUTO TIME EXPIRED");
+    } else {
+        Timer::after(MAP_WATCH_DURATION).await;
     }
 }
 
@@ -1870,6 +1903,13 @@ impl From<&'static str> for PeerProbeError {
     }
 }
 
+struct PeerWatch<'a> {
+    discovery: Option<&'a Discovery>,
+    overlay_poll: &'a mut RunnerPoll,
+    service_switch: &'a service_retry::SwitchCooldown,
+    station: WatchStation,
+}
+
 #[allow(
     clippy::large_futures,
     clippy::large_stack_frames,
@@ -1882,8 +1922,12 @@ async fn probe_peer(
     services: &Services,
     mode: WatchMode,
     request: WatchRequest,
-    autonomous: &mut Autonomous,
-    station: WatchStation,
+    PeerWatch {
+        discovery,
+        overlay_poll,
+        service_switch,
+        station,
+    }: PeerWatch<'_>,
 ) -> Result<(), PeerProbeError> {
     let live = &services.map;
     let WatchRequest {
@@ -1896,22 +1940,12 @@ async fn probe_peer(
         Timer::after_millis(100).await;
     }
     let mut sweep = service_retry::Sweep::default();
-    let discovery = autonomous
-        .discovery
-        .as_ref()
-        .filter(|_| matches!(mode, WatchMode::Autonomous));
     loop {
         let mut selected_attempt = None;
         let (peer, path, service) = match mode {
             WatchMode::Autonomous => {
-                let attempt = next_socks_attempt(
-                    live,
-                    clock,
-                    &mut sweep,
-                    &autonomous.service_switch,
-                    station,
-                )
-                .await?;
+                let attempt =
+                    next_socks_attempt(live, clock, &mut sweep, service_switch, station).await?;
                 selected_attempt = Some(attempt);
                 let (peer, path) = match attempt.attempt {
                     service_retry::Attempt::Direct(peer) => (peer, control::tunnel::Mode::Direct),
@@ -1970,16 +2004,9 @@ async fn probe_peer(
             discovery,
             splice: services.splice,
         };
-        let result = crate::tunnel_bench::probe(
-            stack,
-            identity,
-            live,
-            clock,
-            peer,
-            bench,
-            &mut autonomous.overlay_poll,
-        )
-        .await;
+        let result =
+            crate::tunnel_bench::probe(stack, identity, live, clock, peer, bench, overlay_poll)
+                .await;
         let Some(attempt) = selected_attempt else {
             return result.map_err(PeerProbeError::Route);
         };
@@ -2003,7 +2030,7 @@ async fn next_socks_attempt(
     use service_retry::Selection;
 
     loop {
-        let now = control::direct::clock(clock.0, clock.1).unix_secs;
+        let now = live.clock(clock, control::direct::clock).unix_secs;
         let next = live.with_snapshot(|map| {
             let generation = live.service_generation();
             sweep.observe_generation(generation);

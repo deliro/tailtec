@@ -227,7 +227,12 @@ async fn connect_and_upgrade(
         .await
         .map_err(|_| "timeout")?
         .map_err(|_| "TCP")?;
-    if let Some((time, received)) = tls_time {
+    if let Some(anchor) = tls_time {
+        let (time, received) = if let Operation::Map(run, _) = &operation {
+            run.live.clock_anchor(anchor)
+        } else {
+            anchor
+        };
         let mut tls_rx = tls_read_buffer()?;
         let mut tls_tx = [0; 512];
         let mut connection = Connection::new(socket, tls_rx.tls_bytes()?, &mut tls_tx);

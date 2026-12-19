@@ -259,7 +259,10 @@ fn owner_key(config: Config<'_>, address: IpAddress) -> Option<[u8; 32]> {
     if config.activity.map(Activity::peer) != Some(remote) {
         return None;
     }
-    let now = crate::control::direct::clock(config.time.0, config.time.1).unix_secs;
+    let now = config
+        .live
+        .clock(config.time, crate::control::direct::clock)
+        .unix_secs;
     config.live.with_snapshot(|map| {
         let key = map.peer_for_ipv4(remote, now)?.key;
         map.permits_owner_tcp(&key, remote, config.local_ip, PORT, now)

@@ -987,7 +987,7 @@ impl Config<'_> {
     }
 
     fn authorized_key(&self) -> Result<[u8; 32], &'static str> {
-        let now = clock(self.time.0, self.time.1).unix_secs;
+        let now = self.live.clock(self.time, clock).unix_secs;
         let key = self
             .live
             .with_snapshot(|map| map.peer_for_ipv4(self.peer_ip, now).map(|peer| peer.key))
@@ -998,7 +998,7 @@ impl Config<'_> {
     }
 
     fn check(&self, key: &[u8; 32]) -> Result<(), &'static str> {
-        let now = clock(self.time.0, self.time.1).unix_secs;
+        let now = self.live.clock(self.time, clock).unix_secs;
         self.live
             .with_snapshot(|map| {
                 if self.activity.is_some() {

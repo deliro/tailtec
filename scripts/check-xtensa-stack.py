@@ -56,6 +56,11 @@ MAX_WATCH_CHAIN = 7168
 WIFI_RECOVERY_ACTION = "<tailtec_firmware::wifi::retry::station::Recovery>::action"
 WIFI_STABLE = "tailtec_firmware::wifi::station_until_stable::{closure#0}"
 WIFI_CONTROL = "tailtec_firmware::wifi::check_control::{closure#0}"
+CLOCK_WATCH = f"{WIFI_PREFIX}tailtec_firmware::wifi::watch_clock::{{closure#0}}>"
+CLOCK_ALLOCATE = "tailtec_firmware::clock_sync::allocate_live_probe"
+CLOCK_LIVE = "tailtec_firmware::clock_sync::fetch_live::{closure#0}"
+CLOCK_FETCH = "tailtec_firmware::clock_sync::fetch::{closure#0}"
+CLOCK_VALIDATE = "tailtec_firmware::clock_sync::validate"
 WIFI_CONTROLLER = "<esp_radio::wifi::WifiController>::"
 TUNNEL_POLL = (
     "tailtec_firmware::tunnel_bench::poll_one"
@@ -600,6 +605,52 @@ def wifi_recovery_stack_budget(
     return budget
 
 
+def clock_refresh_stack_budget(
+    disassembly: str, symbol_table: str, *, required: bool = False,
+) -> Optional[int]:
+    symbols = list(SYMBOL.finditer(disassembly))
+    names = {symbol[1] for symbol in symbols}
+    if not {CLOCK_WATCH, CLOCK_ALLOCATE, CLOCK_LIVE} & names:
+        if required:
+            raise ValueError("missing linked authenticated clock refresh")
+        return None
+    functions = linked_functions(disassembly, symbols, symbol_table)
+
+    def path(*names: str, parent: Optional[int] = None) -> list[int]:
+        stages = tuple(f"^{re.escape(name)}$" for name in names)
+        return linked_named_path(functions, stages, parent, route="clock refresh")
+
+    def size(addresses: list[int]) -> int:
+        return sum(check_frame(functions[a].name, functions[a].instructions, MAX_FRAME)
+                   for a in addresses)
+
+    roots = set(WIFI_ROOT_POLLS) & names
+    if len(roots) != 1:
+        raise ValueError("expected one Wi-Fi root poll for clock refresh")
+    outer = path(next(iter(roots)), WIFI_POLLS["serve"], WIFI_POLLS["watch_map"], CLOCK_WATCH)
+    if CLOCK_LIVE in names:
+        outer += path(CLOCK_LIVE, parent=outer[-1])
+    parent = outer[-1]
+    allocation = path(CLOCK_ALLOCATE, parent=parent) if CLOCK_ALLOCATE in names else []
+    poll = []
+    if CLOCK_FETCH in names:
+        if any(functions[a].name == CLOCK_FETCH for a in functions[parent].targets & functions.keys()):
+            poll = path(CLOCK_FETCH, parent=parent)
+        elif any(opcode.startswith("callx") for opcode, _ in functions[parent].instructions):
+            # Pin<Box<fetch's future>> can poll through a register. The boxed
+            # producer's unique poll symbol supplies that indirect frame.
+            if not allocation:
+                raise ValueError("indirect clock fetch has no linked box allocator")
+            poll = path(CLOCK_FETCH)
+        else:
+            raise ValueError("missing linked clock fetch poll")
+    validation = path(CLOCK_VALIDATE, parent=(poll or outer)[-1]) if CLOCK_VALIDATE in names else []
+    budget = size(outer) + max(size(allocation), size(poll + validation))
+    if budget > MAX_WATCH_CHAIN:
+        raise ValueError(f"clock refresh poll chain is {budget} bytes (limit {MAX_WATCH_CHAIN})")
+    return budget
+
+
 def map_https_stack_budget(disassembly: str, symbol_table: str) -> dict[str, int]:
     functions = linked_functions(disassembly, list(SYMBOL.finditer(disassembly)), symbol_table)
 
@@ -690,6 +741,9 @@ def main() -> int:
     parser.add_argument(
         "--require-station-recovery", action="store_true", help="require linked XIAO Wi-Fi recovery paths"
     )
+    parser.add_argument(
+        "--require-clock-refresh", action="store_true", help="require linked authenticated clock refresh paths"
+    )
     args = parser.parse_args()
     try:
         result = subprocess.run(
@@ -711,6 +765,9 @@ def main() -> int:
         recovery = wifi_recovery_stack_budget(
             result.stdout, table.stdout, required=args.require_station_recovery
         )
+        clock_refresh = clock_refresh_stack_budget(
+            result.stdout, table.stdout, required=args.require_clock_refresh
+        )
         map_https = map_https_stack_budget(result.stdout, table.stdout) if args.require_control_map else {}
     except subprocess.CalledProcessError as error:
         print(error.stderr.strip() or str(error), file=sys.stderr)
@@ -723,6 +780,8 @@ def main() -> int:
     print(f"Wi-Fi watch poll chain is {watch_chain_size(frames)} bytes (limit {MAX_WATCH_CHAIN}).")
     if recovery is not None:
         print(f"Linked XIAO Wi-Fi recovery poll chain is {recovery} bytes (limit {MAX_WATCH_CHAIN}).")
+    if clock_refresh is not None:
+        print(f"Linked clock refresh poll chain is {clock_refresh} bytes (limit {MAX_WATCH_CHAIN}).")
     print(
         f"CPU0 reserve {reserve} bytes. DERP poll {derp_frames[DERP_POLL]} bytes. "
         f"Estimated DERP TLS {tls}, WireGuard init {init}, and rebind {rebind} bytes."
@@ -733,7 +792,9 @@ def main() -> int:
     if map_https:
         estimates = ", ".join(f"{phase} {size}" for phase, size in map_https.items())
         print(f"Linked control map HTTPS estimates in bytes: {estimates}.")
-    budget = max(tls, init, rebind, recovery or 0, *standby.values(), *map_https.values()) + STACK_MARGIN
+    budget = max(
+        tls, init, rebind, recovery or 0, clock_refresh or 0, *standby.values(), *map_https.values()
+    ) + STACK_MARGIN
     if budget > reserve:
         print(f"CPU0 stack requires {budget} bytes including margin, has {reserve}.", file=sys.stderr)
         return 1

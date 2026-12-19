@@ -48,7 +48,7 @@ impl Echo {
     }
 
     fn permitted(&self, live: &LiveMap) -> bool {
-        let now = clock(self.time.0, self.time.1).unix_secs;
+        let now = live.clock(self.time, clock).unix_secs;
         live.with_snapshot(|map| map.permits_tcp_from(self.peer, self.local, self.port, now))
             .unwrap_or(false)
     }

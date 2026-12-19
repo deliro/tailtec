@@ -108,7 +108,7 @@ pub async fn probe(
         let activity = activity.as_ref();
         let admin_port = tunnel::admin_port(activity);
         let (device, packets) = link.split_with_receive_burst(receive_burst, |key, packet| {
-            let now = clock(time.0, time.1).unix_secs;
+            let now = live.clock(time, clock).unix_secs;
             let peer = activity.map_or(peer, socks5::Activity::peer);
             let destination = packet.get(22..24);
             let service = if destination == Some(port.to_be_bytes().as_slice()) {
@@ -456,7 +456,7 @@ async fn rotate_idle_peer(config: socks5::Config<'_>, path: tunnel::Mode) {
             .idle_since()
             .is_some_and(|idle| idle.elapsed() >= PEER_IDLE)
         {
-            let now = clock(config.time.0, config.time.1).unix_secs;
+            let now = config.live.clock(config.time, clock).unix_secs;
             let alternative = config.live.with_snapshot(|map| {
                 map.owner_tcp_standby_peers(config.port, now)
                     .any(|peer| peer != activity.peer())
@@ -476,7 +476,7 @@ fn choose_target(
     service: Service,
     port: u16,
 ) -> Result<(Ipv4Addr, u16), &'static str> {
-    let now = clock(time.0, time.1).unix_secs;
+    let now = live.clock(time, clock).unix_secs;
     let default_port = match service {
         Service::Echo { .. } => 7001,
         Service::Socks(_) => SOCKS_PORT,
