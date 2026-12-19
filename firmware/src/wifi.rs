@@ -395,11 +395,9 @@ pub async fn check(
     let mut station_slot = crate::psram_capacity::STATION.lease();
     #[cfg(feature = "xiao-psram-cap32")]
     let mut extended = station_slot.as_mut().map(|slot| {
-        crate::psram_capacity::place(
-            slot.storage(),
-            crate::psram_capacity::StationResources::new(),
-        )
-        .unwrap_or_else(|| crate::psram_capacity::fallback("station resource size"))
+        use crate::psram_capacity::{Placed, StationResources, fallback};
+        Placed::<StationResources>::stack(slot.storage())
+            .unwrap_or_else(|| fallback("station resource size"))
     });
     #[cfg(feature = "xiao-psram-cap32")]
     let (stack, mut runner) = match extended.as_mut() {

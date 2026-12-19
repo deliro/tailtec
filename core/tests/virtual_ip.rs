@@ -12,6 +12,7 @@ mod net_runner;
 use core::{
     cell::Cell,
     future::{Future, poll_fn},
+    mem::MaybeUninit,
     net::Ipv4Addr,
     pin::pin,
     task::{Context, Poll, Waker},
@@ -121,6 +122,43 @@ fn idle_listener_does_not_reschedule_itself_but_incoming_packets_wake_it() {
     let idle_wakes = wake_count.0.swap(0, Ordering::Relaxed);
     tunnel.try_receive(&PEER, &packet(1)).unwrap();
     assert_eq!((idle_wakes, wake_count.0.load(Ordering::Relaxed)), (0, 1));
+}
+
+#[test]
+#[allow(
+    unsafe_code,
+    reason = "Exercise the same in-place initialization and destruction as PSRAM."
+)]
+fn stack_resources_release_registered_wakers_on_reuse_and_drop() {
+    let mut storage = MaybeUninit::uninit();
+    let resources = StackResources::<2>::init_in(&mut storage);
+    let mut previous: Option<std::sync::Weak<Wakes>> = None;
+    for _ in 0..2 {
+        let mut link = VirtualIp::new();
+        let (device, _tunnel) = link.split(|_, _| true);
+        let config = Config::ipv4_static(StaticConfigV4 {
+            address: Ipv4Cidr::new(Ipv4Addr::new(100, 64, 0, 2), 32),
+            gateway: None,
+            dns_servers: heapless::Vec::new(),
+        });
+        let (stack, mut runner) = embassy_net::new(device, config, resources, 1);
+        assert!(previous.is_none_or(|old| old.upgrade().is_none()));
+
+        let parent = Arc::new(Wakes::default());
+        previous = Some(Arc::downgrade(&parent));
+        let waker = Waker::from(parent);
+        let mut context = Context::from_waker(&waker);
+        let mut runner = pin!(runner.run());
+        assert!(runner.as_mut().poll(&mut context).is_pending());
+        assert!(
+            pin!(stack.wait_config_down())
+                .poll(&mut context)
+                .is_pending()
+        );
+    }
+    // SAFETY: init_in initialized the slot and the final runner has been dropped.
+    unsafe { storage.assume_init_drop() };
+    assert!(previous.unwrap().upgrade().is_none());
 }
 
 #[test]

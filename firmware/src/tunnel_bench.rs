@@ -145,11 +145,9 @@ pub async fn probe(
         let mut overlay_slot = crate::psram_capacity::OVERLAY.lease();
         #[cfg(feature = "xiao-psram-cap32")]
         let mut extended = overlay_slot.as_mut().map(|slot| {
-            crate::psram_capacity::place(
-                slot.storage(),
-                crate::psram_capacity::OverlayResources::new(),
-            )
-            .unwrap_or_else(|| crate::psram_capacity::fallback("overlay resource size"))
+            use crate::psram_capacity::{OverlayResources, Placed, fallback};
+            Placed::<OverlayResources>::stack(slot.storage())
+                .unwrap_or_else(|| fallback("overlay resource size"))
         });
         #[cfg(feature = "xiao-psram-cap32")]
         let (overlay, mut runner) = match extended.as_mut() {

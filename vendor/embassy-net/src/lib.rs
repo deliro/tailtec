@@ -73,12 +73,20 @@ const MAX_HOSTNAME_LEN: usize = 32;
 
 /// Memory resources needed for a network stack.
 pub struct StackResources<const SOCK: usize> {
+    initialization: Initialization,
     sockets: MaybeUninit<[SocketStorage<'static>; SOCK]>,
     inner: MaybeUninit<RefCell<Inner>>,
     #[cfg(feature = "dns")]
     queries: MaybeUninit<[Option<dns::DnsQuery>; MAX_QUERIES]>,
     #[cfg(feature = "dhcpv4-hostname")]
     hostname: HostnameResources,
+}
+
+#[derive(Clone, Copy)]
+enum Initialization {
+    Empty,
+    Storage,
+    Stack,
 }
 
 #[cfg(feature = "dhcpv4-hostname")]
@@ -91,6 +99,7 @@ impl<const SOCK: usize> StackResources<SOCK> {
     /// Create a new set of stack resources.
     pub const fn new() -> Self {
         Self {
+            initialization: Initialization::Empty,
             sockets: MaybeUninit::uninit(),
             inner: MaybeUninit::uninit(),
             #[cfg(feature = "dns")]
@@ -101,6 +110,41 @@ impl<const SOCK: usize> StackResources<SOCK> {
                 data: MaybeUninit::uninit(),
             },
         }
+    }
+
+    /// Initialize a fresh slot in place without moving a stack-sized value.
+    /// A caller that owns the backing slot must drop this value before reuse.
+    pub fn init_in(slot: &mut MaybeUninit<Self>) -> &mut Self {
+        // SAFETY: Every other field is `MaybeUninit` or contains only
+        // `MaybeUninit` fields. The slot is uniquely borrowed for initialization.
+        unsafe {
+            (&raw mut (*slot.as_mut_ptr()).initialization).write(Initialization::Empty);
+            slot.assume_init_mut()
+        }
+    }
+
+    fn clear(&mut self) {
+        let initialization = core::mem::replace(&mut self.initialization, Initialization::Empty);
+        if matches!(initialization, Initialization::Stack) {
+            // SAFETY: `new` marks this state only after writing `inner`. The
+            // exclusive resources borrow excludes live stack and runner handles.
+            unsafe { self.inner.assume_init_drop() };
+        }
+        if matches!(initialization, Initialization::Stack | Initialization::Storage) {
+            // SAFETY: Both arrays were initialized before entering `Storage`.
+            // Drop socket storage before DNS query storage that it may borrow.
+            unsafe {
+                self.sockets.assume_init_drop();
+                #[cfg(feature = "dns")]
+                self.queries.assume_init_drop();
+            }
+        }
+    }
+}
+
+impl<const SOCK: usize> Drop for StackResources<SOCK> {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -340,7 +384,11 @@ pub fn new<'d, D: Driver, const SOCK: usize>(
         core::mem::transmute(x)
     }
 
+    resources.clear();
     let sockets = resources.sockets.write([SocketStorage::EMPTY; SOCK]);
+    #[cfg(feature = "dns")]
+    let queries = resources.queries.write([const { None }; MAX_QUERIES]);
+    resources.initialization = Initialization::Storage;
     #[allow(unused_mut)]
     let mut sockets: SocketSet<'static> = SocketSet::new(unsafe { transmute_slice(sockets) });
 
@@ -350,7 +398,7 @@ pub fn new<'d, D: Driver, const SOCK: usize>(
     let dns_socket = sockets.add(dns::Socket::new(
         &[],
         managed::ManagedSlice::Borrowed(unsafe {
-            transmute_slice(resources.queries.write([const { None }; MAX_QUERIES]))
+            transmute_slice(queries)
         }),
     ));
 
@@ -385,6 +433,7 @@ pub fn new<'d, D: Driver, const SOCK: usize>(
     inner.apply_static_config();
 
     let inner = &*resources.inner.write(RefCell::new(inner));
+    resources.initialization = Initialization::Stack;
     let stack = Stack { inner };
     (stack, Runner { driver, stack })
 }

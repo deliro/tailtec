@@ -125,15 +125,25 @@ impl Drop for Lease {
 
 pub struct Placed<'a, T>(&'a mut T);
 
+pub fn place<T>(bytes: &mut [MaybeUninit<u8>], value: T) -> Option<Placed<'_, T>> {
+    Some(Placed(typed_slot(bytes)?.write(value)))
+}
+
+impl<'a, const SOCK: usize> Placed<'a, StackResources<SOCK>> {
+    pub fn stack(bytes: &'a mut [MaybeUninit<u8>]) -> Option<Self> {
+        Some(Self(StackResources::init_in(typed_slot(bytes)?)))
+    }
+}
+
 #[allow(
     unsafe_code,
     reason = "Checked alignment and bounds permit a typed borrow of external storage."
 )]
-pub fn place<T>(bytes: &mut [MaybeUninit<u8>], value: T) -> Option<Placed<'_, T>> {
+fn typed_slot<T>(bytes: &mut [MaybeUninit<u8>]) -> Option<&mut MaybeUninit<T>> {
     // SAFETY: MaybeUninit imposes no validity requirement on the bytes.
     // The aligned middle is the only part accessed through the new type.
     let (_, values, _) = unsafe { bytes.align_to_mut::<MaybeUninit<T>>() };
-    Some(Placed(values.first_mut()?.write(value)))
+    values.first_mut()
 }
 
 impl<T: Unpin> Placed<'_, T> {
