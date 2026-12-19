@@ -60,13 +60,13 @@ pub mod station {
         count: NonZeroUsize,
         profile: usize,
         remaining: usize,
-        coverage: SweepCoverage,
+        evidence: SweepEvidence,
     }
 
     #[derive(Clone, Copy)]
-    enum SweepCoverage {
-        Full,
-        SkippedProfile,
+    enum SweepEvidence {
+        NoNetworkFailure,
+        NetworkFailure,
     }
 
     #[derive(Clone, Copy)]
@@ -109,7 +109,7 @@ pub mod station {
                         0
                     },
                     remaining: count.get(),
-                    coverage: SweepCoverage::Full,
+                    evidence: SweepEvidence::NoNetworkFailure,
                 }),
                 resume_at: self.resume_at.max(at),
                 ..self
@@ -141,9 +141,11 @@ pub mod station {
             let Some(sweep) = self.sweep else {
                 return self;
             };
-            let coverage = match failure {
-                StationAttemptError::Association | StationAttemptError::Dhcp => sweep.coverage,
-                StationAttemptError::Profile => SweepCoverage::SkippedProfile,
+            let evidence = match failure {
+                StationAttemptError::Association | StationAttemptError::Dhcp => {
+                    SweepEvidence::NetworkFailure
+                }
+                StationAttemptError::Profile => sweep.evidence,
                 StationAttemptError::Disconnect | StationAttemptError::Prepare => {
                     return match self.radio {
                         Radio::Started { eligible_at } => Self {
@@ -163,24 +165,24 @@ pub mod station {
                     sweep: Some(Sweep {
                         profile,
                         remaining: sweep.remaining.saturating_sub(1),
-                        coverage,
+                        evidence,
                         ..sweep
                     }),
                     ..self
                 };
             }
-            let (failed_sweeps, delay) = match coverage {
-                SweepCoverage::Full => (
+            let (failed_sweeps, delay) = match evidence {
+                SweepEvidence::NetworkFailure => (
                     self.failed_sweeps.saturating_add(1),
                     self.delay.saturating_mul(2).min(MAX_DELAY),
                 ),
-                SweepCoverage::SkippedProfile => (self.failed_sweeps, self.delay),
+                SweepEvidence::NoNetworkFailure => (0, FIRST_DELAY),
             };
             Self {
                 sweep: Some(Sweep {
                     profile,
                     remaining: sweep.count.get(),
-                    coverage: SweepCoverage::Full,
+                    evidence: SweepEvidence::NoNetworkFailure,
                     ..sweep
                 }),
                 failed_sweeps,
@@ -198,7 +200,7 @@ pub mod station {
                     failed_sweeps: 0,
                     sweep: self.sweep.map(|sweep| Sweep {
                         remaining: sweep.count.get(),
-                        coverage: SweepCoverage::Full,
+                        evidence: SweepEvidence::NoNetworkFailure,
                         ..sweep
                     }),
                     ..self

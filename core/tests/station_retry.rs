@@ -122,22 +122,56 @@ fn failed_preparation_normalizes_the_radio_without_completing_a_sweep() {
 }
 
 #[test]
-fn rejected_profiles_allow_fallbacks_and_incomplete_sweeps_wait_without_counting() {
-    let mut recovery = Recovery::default().begin(1, 2, seconds(0));
-    for (profile, at, failure) in [
-        (1, 0, StationAttemptError::Profile),
-        (0, 20, StationAttemptError::Association),
-        (1, 25, StationAttemptError::Profile),
-        (0, 25, StationAttemptError::Profile),
-        (1, 30, StationAttemptError::Profile),
-        (0, 30, StationAttemptError::Profile),
+fn rejected_profiles_do_not_mask_failures_of_usable_profiles() {
+    let mut recovery = Recovery::default().begin(1, 3, seconds(0));
+    for (profile, at, failure, sweeps) in [
+        (1, 0, StationAttemptError::Profile, 0),
+        (2, 20, StationAttemptError::Association, 0),
+        (0, 20, StationAttemptError::Profile, 1),
+        (1, 25, StationAttemptError::Profile, 1),
+        (2, 50, StationAttemptError::Dhcp, 1),
+        (0, 50, StationAttemptError::Profile, 2),
     ] {
         assert_eq!(recovery.action(seconds(at)), Action::Associate(profile));
         recovery = recovery.attempt_failed(failure, seconds(at));
-        assert_eq!(recovery.sweep_failures(), 0);
+        assert_eq!(recovery.sweep_failures(), sweeps);
     }
-    assert_eq!(recovery.action(seconds(34)), Action::WaitUntil(seconds(35)));
-    assert_eq!(recovery.action(seconds(35)), Action::Associate(1));
+    assert_eq!(recovery.action(seconds(59)), Action::WaitUntil(seconds(60)));
+    assert_eq!(recovery.action(seconds(60)), Action::Restart(1));
+}
+
+#[test]
+fn sweeps_with_only_rejected_profiles_do_not_restart_the_radio() {
+    let mut recovery = Recovery::default().begin(1, 2, seconds(0));
+    for at in [0, 5, 10, 15, 20] {
+        for profile in [1, 0] {
+            assert_eq!(recovery.action(seconds(at)), Action::Associate(profile));
+            recovery = recovery.attempt_failed(StationAttemptError::Profile, seconds(at));
+            assert_eq!(recovery.sweep_failures(), 0);
+        }
+        assert_eq!(
+            recovery.action(seconds(at)),
+            Action::WaitUntil(seconds(at.saturating_add(5)))
+        );
+    }
+}
+
+#[test]
+fn an_all_rejected_sweep_clears_a_restart_pending_from_earlier_failures() {
+    let recovery = Recovery::default()
+        .begin(0, 1, seconds(0))
+        .attempt_failed(StationAttemptError::Association, seconds(0))
+        .attempt_failed(StationAttemptError::Association, seconds(5));
+    assert_eq!(recovery.action(seconds(15)), Action::Restart(0));
+    let recovery = recovery
+        .restarted(seconds(15), RestartResult::Started)
+        .attempt_failed(StationAttemptError::Association, seconds(15))
+        .attempt_failed(StationAttemptError::Association, seconds(35));
+    assert_eq!(recovery.sweep_failures(), 2);
+    assert_eq!(recovery.action(seconds(55)), Action::Associate(0));
+    let recovery = recovery.attempt_failed(StationAttemptError::Profile, seconds(55));
+    assert_eq!(recovery.sweep_failures(), 0);
+    assert_eq!(recovery.action(seconds(75)), Action::Associate(0));
 }
 
 #[derive(Debug)]
