@@ -1,4 +1,5 @@
 mod queued_tx;
+mod relay_attempts;
 mod relay_loss;
 mod tcp;
 
@@ -50,11 +51,15 @@ use super::{
     write_http,
 };
 
-use self::tcp::{Frame, SplitIo, TcpExit};
+use self::{
+    relay_attempts::Attempts,
+    tcp::{Frame, SplitIo, TcpExit},
+};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(25);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(4);
+const ABORT_TIMEOUT: Duration = Duration::from_millis(100);
 const FRAME_PAYLOAD_BYTES: usize = MAX_DATAGRAM_BYTES + 32;
 const HTTP_HEADER_BYTES: usize = 2048;
 const TCP_SOCKET_BYTES: usize = 8 * 1024;
@@ -91,7 +96,6 @@ fn is_service_payload(data: &[u8]) -> bool {
     (72..=MAX_DATAGRAM_BYTES).contains(&data.len()) && data.starts_with(&[4, 0, 0, 0])
 }
 
-#[derive(Eq, PartialEq)]
 struct Relay {
     region: RegionId,
     host: String<253>,
@@ -101,19 +105,49 @@ struct Relay {
 }
 
 impl Relay {
-    fn select(map: &MapSnapshot, peer_ip: Ipv4Addr, unix: u64) -> Option<Self> {
+    fn peer_region(map: &MapSnapshot, peer_ip: Ipv4Addr, unix: u64) -> Option<RegionId> {
         let peer = map.peer_for_ipv4(peer_ip, unix)?;
-        let region = peer.home_derp.or_else(|| map.node()?.home_derp)?;
-        Self::in_region(map, region)
+        peer.home_derp.or_else(|| map.node()?.home_derp)
     }
 
-    fn in_region(map: &MapSnapshot, region: RegionId) -> Option<Self> {
-        let entry = map.derp_regions().iter().find(|entry| entry.id == region)?;
-        entry
-            .nodes
-            .as_slice()
+    fn nodes(map: &MapSnapshot, region: RegionId) -> &[DerpNode] {
+        map.derp_regions()
             .iter()
-            .find_map(|node| Self::from_node(region, node))
+            .find(|entry| entry.id == region)
+            .map_or(&[], |entry| entry.nodes.as_slice())
+    }
+
+    fn candidates(map: &MapSnapshot, region: RegionId) -> impl Iterator<Item = Option<Self>> + '_ {
+        Self::nodes(map, region)
+            .iter()
+            .map(move |node| Self::from_node(region, node))
+    }
+
+    fn is_current(&self, map: &MapSnapshot) -> bool {
+        Self::nodes(map, self.region).iter().any(|node| {
+            !node.stun_only
+                && node.ipv4 == self.ipv4
+                && node.host_name.as_str() == self.host.as_str()
+                && Self::cert_name(node) == self.cert_name.as_str()
+                && Self::port(node) == self.port
+        })
+    }
+
+    fn cert_name(node: &DerpNode) -> &str {
+        let name = node.cert_name.as_str();
+        if name.is_empty() {
+            node.host_name.as_str()
+        } else {
+            name
+        }
+    }
+
+    const fn port(node: &DerpNode) -> u16 {
+        if node.derp_port == 0 {
+            443
+        } else {
+            node.derp_port
+        }
     }
 
     fn from_node(region: RegionId, node: &DerpNode) -> Option<Self> {
@@ -122,22 +156,12 @@ impl Relay {
         }
         let host = node.host_name.as_str();
         let _ = DnsName::try_from(host).ok()?;
-        let override_name = node.cert_name.as_str();
-        let cert_name = if override_name.is_empty() {
-            host
-        } else {
-            override_name
-        };
         Some(Self {
             region,
             host: String::try_from(host).ok()?,
-            cert_name: String::try_from(cert_name).ok()?,
+            cert_name: String::try_from(Self::cert_name(node)).ok()?,
             ipv4: node.ipv4,
-            port: if node.derp_port == 0 {
-                443
-            } else {
-                node.derp_port
-            },
+            port: Self::port(node),
         })
     }
 }
@@ -263,185 +287,232 @@ async fn run_probe(
     esp_println::println!("TAILTEC DERP START");
     let now = clock(time.0, time.1);
     let autonomous = matches!(&goal, Goal::Tcp(config, _) if config.activity.is_some());
-    let (relay, disco) = live
+    let (region, peer_disco) = live
         .with_snapshot(|map| {
             if !peer.is_current(map, now) {
                 return Err("DERP peer");
             }
             let peer_ip = peer.peer_ip();
-            let home = if autonomous {
-                map.node()
-                    .and_then(|node| node.home_derp)
-                    .and_then(|region| Relay::in_region(map, region))
-            } else {
-                None
-            };
-            let relay = home
-                .or_else(|| Relay::select(map, peer_ip, now.unix_secs))
+            let home = map.node().and_then(|node| node.home_derp);
+            let preferred_home = home.filter(|&region| {
+                autonomous && Relay::candidates(map, region).any(|relay| relay.is_some())
+            });
+            let region = preferred_home
+                .or_else(|| Relay::peer_region(map, peer_ip, now.unix_secs))
                 .ok_or("DERP region")?;
             let peer_disco = map
                 .peer_for_ipv4(peer_ip, now.unix_secs)
                 .and_then(|peer| peer.disco_key)
                 .ok_or("DERP peer discovery")?;
-            let disco = discovery
-                .channel(peer_disco)
-                .map_err(|_| "DERP peer discovery")?;
-            Ok((relay, disco))
+            Ok((region, peer_disco))
         })
         .ok_or("DERP map")??;
+    let disco = discovery
+        .channel(peer_disco)
+        .map_err(|_| "DERP peer discovery")?;
 
     let mut rx = [0; TCP_SOCKET_BYTES];
     let mut tx = [0; TCP_SOCKET_BYTES];
     let mut tls_tx = [0; TLS_WRITE_BYTES];
     let mut frame = Frame::new();
-    let deadline = Instant::now().checked_add(CONNECT_TIMEOUT).ok_or("time")?;
-    let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
-    with_deadline(deadline, dial(stack, &relay, &mut socket))
-        .await
-        .map_err(|_| "DERP connect timeout")??;
-    esp_println::println!("TAILTEC DERP TCP OPEN");
-    let (reader, writer) = socket.split();
-    let reader = Mutex::<NoopRawMutex, _>::new(reader);
-    let writer = Mutex::<NoopRawMutex, _>::new(writer);
-    let io = SplitIo::new(&reader, &writer);
-    let mut tls_rx = tls_read_buffer()?;
-    let mut connection_slot = Some(TlsConnection::<_, Aes128GcmSha256>::new(
-        io,
-        tls_rx.tls_bytes()?,
-        &mut tls_tx,
-    ));
-    let connection = connection_slot.as_mut().ok_or("DERP TLS connection")?;
-    let session = {
-        let mut establish = pin!(authenticate_connection(
-            connection,
-            &relay,
-            clock(time.0, time.1).unix_secs,
-            identity,
-            &mut frame.body,
-        ));
-        with_deadline(deadline, poll_fn(|cx| poll_phase(establish.as_mut(), cx)))
-            .await
-            .map_err(|_| "DERP connect timeout")??
-    };
-
-    let mut udp_buffers = if autonomous {
-        StandbyBuffer::lease()
-    } else {
-        None
-    };
-    #[cfg(feature = "xiao-psram-windows")]
-    let mut metadata = StandbyMetadata::<{ direct::BURST_TX_SLOTS }>::new();
-    #[cfg(not(feature = "xiao-psram-windows"))]
-    let mut metadata: StandbyMetadata = StandbyMetadata::new();
-    let mut udp = match (&goal, udp_buffers.as_mut()) {
-        (Goal::Tcp(config, _), Some(buffers)) => {
-            let mut open = pin!(Standby::open(
-                stack,
-                metadata.buffers(),
-                buffers.bytes(),
-                *config,
-                peer
-            ));
-            poll_fn(|cx| poll_phase(open.as_mut(), cx)).await
-        }
-        (Goal::Tcp(..) | Goal::Echo(_), _) => None,
-    };
-    if udp.is_some() {
-        esp_println::println!("TAILTEC UDP STANDBY READY");
-    }
-
-    {
-        let mut publication = pin!(publisher.publish(LocalNetworkInfo {
-            endpoint: udp.as_ref().map(|udp| udp.local),
-            stun_endpoint: udp.as_ref().and_then(|udp| udp.external),
-            preferred_derp: Some(relay.region),
-            disco_key: Some(*discovery.public_key()),
-        }));
-        poll_fn(|cx| poll_phase(publication.as_mut(), cx)).await?;
-    }
-    esp_println::println!("TAILTEC DERP AUTHENTICATED");
-
-    let (mode, service_port) = match &goal {
-        Goal::Echo(mode) => (*mode, None),
-        Goal::Tcp(config, _) => (Mode::Connect, Some(config.service_port)),
-    };
-    let mut probe = RelayProbe {
-        relay: &relay,
-        peer,
-        live,
-        mode,
-        service_port,
-        time,
-        session: &session,
-        disco,
-        discovery,
-        autonomous,
-        local_node_key: identity.node_public_key(),
-        route: Route::new(Path::Derp),
-    };
-    let result = match goal {
-        Goal::Echo(_) => {
-            // Cancellation discards the entire connection, including partial TLS records.
-            let mut exchange = pin!(probe.exchange(connection, &mut frame.body));
-            with_timeout(
-                PROBE_TIMEOUT,
-                poll_fn(|cx| poll_phase(exchange.as_mut(), cx)),
-            )
-            .await
-            .map_err(|_| "DERP peer timeout")?
-        }
-        Goal::Tcp(config, packets) => {
-            // Flushing a frame publishes the TLS record to the TCP send queue.
-            // Only authenticated tunnel traffic uses this pipelined policy.
-            connection.set_flush_policy(FlushPolicy::Relaxed);
-            let exit = {
-                let (reader, writer) = connection.split();
-                let mut service = pin!(probe.serve_tcp(
-                    reader,
-                    writer,
-                    &mut frame,
-                    config,
-                    packets,
-                    udp.as_mut()
-                ));
-                poll_fn(|cx| poll_phase(service.as_mut(), cx)).await?
-            };
-            match exit {
-                TcpExit::Complete => {
-                    drop(probe);
-                    let mut closing = pin!(close_transport(&mut connection_slot));
-                    poll_fn(|cx| poll_phase(closing.as_mut(), cx)).await
+    let mut attempts = Attempts::default();
+    loop {
+        let now = clock(time.0, time.1);
+        let (relay, next) = live
+            .with_snapshot(|map| {
+                if !peer.is_current(map, now)
+                    || map
+                        .peer_for_ipv4(peer.peer_ip(), now.unix_secs)
+                        .and_then(|peer| peer.disco_key)
+                        != Some(peer_disco)
+                {
+                    return Err("DERP map changed");
                 }
-                TcpExit::RelayLost => {
-                    // Neither half may outlive the failed transport, especially
-                    // after a canceled partial TLS record.
-                    let _ = connection_slot.take();
-                    drop(reader);
-                    drop(writer);
-                    socket.abort();
-                    drop(tls_rx);
-                    let mut direct = pin!(probe.continue_direct(config, packets, udp.as_mut()));
-                    // Give the runner a bounded chance to send the TCP reset
-                    // while the independently polled direct transfer continues.
-                    let result = select(
-                        with_timeout(Duration::from_millis(100), socket.flush()),
-                        poll_fn(|cx| poll_phase(direct.as_mut(), cx)),
-                    )
-                    .await;
-                    drop(socket);
-                    esp_println::println!("TAILTEC DERP TRANSPORT RELEASED");
-                    return match result {
-                        Either::First(_) => poll_fn(|cx| poll_phase(direct.as_mut(), cx)).await,
-                        Either::Second(result) => result,
-                    };
+                attempts
+                    .next(Relay::candidates(map, region))
+                    .ok_or_else(|| attempts.error())
+            })
+            .ok_or("DERP map")??;
+        attempts = next;
+        esp_println::println!(
+            "TAILTEC DERP RELAY TRY region={} node={}",
+            region,
+            attempts.number()
+        );
+        let deadline = Instant::now().checked_add(CONNECT_TIMEOUT).ok_or("time")?;
+        let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
+        if let Err(error) = with_deadline(deadline, dial(stack, &relay, &mut socket))
+            .await
+            .map_err(|_| "DERP connect timeout")
+            .flatten()
+        {
+            record_relay_failure(&mut socket, error).await;
+            attempts = attempts.failed(error);
+            continue;
+        }
+        esp_println::println!("TAILTEC DERP TCP OPEN");
+        let (reader, writer) = socket.split();
+        let reader = Mutex::<NoopRawMutex, _>::new(reader);
+        let writer = Mutex::<NoopRawMutex, _>::new(writer);
+        let io = SplitIo::new(&reader, &writer);
+        let mut tls_rx = tls_read_buffer()?;
+        let mut connection_slot = Some(TlsConnection::<_, Aes128GcmSha256>::new(
+            io,
+            tls_rx.tls_bytes()?,
+            &mut tls_tx,
+        ));
+        let connection = connection_slot.as_mut().ok_or("DERP TLS connection")?;
+        let session = {
+            let mut establish = pin!(authenticate_connection(
+                connection,
+                &relay,
+                clock(time.0, time.1).unix_secs,
+                identity,
+                &mut frame.body,
+            ));
+            with_deadline(deadline, poll_fn(|cx| poll_phase(establish.as_mut(), cx)))
+                .await
+                .map_err(|_| "DERP connect timeout")
+                .flatten()
+        };
+        let session = match session {
+            Ok(session) => session,
+            Err(error) => {
+                let _ = connection_slot.take();
+                drop(reader);
+                drop(writer);
+                drop(tls_rx);
+                record_relay_failure(&mut socket, error).await;
+                attempts = attempts.failed(error);
+                continue;
+            }
+        };
+
+        let mut udp_buffers = if autonomous {
+            StandbyBuffer::lease()
+        } else {
+            None
+        };
+        #[cfg(feature = "xiao-psram-windows")]
+        let mut metadata = StandbyMetadata::<{ direct::BURST_TX_SLOTS }>::new();
+        #[cfg(not(feature = "xiao-psram-windows"))]
+        let mut metadata: StandbyMetadata = StandbyMetadata::new();
+        let mut udp = match (&goal, udp_buffers.as_mut()) {
+            (Goal::Tcp(config, _), Some(buffers)) => {
+                let mut open = pin!(Standby::open(
+                    stack,
+                    metadata.buffers(),
+                    buffers.bytes(),
+                    *config,
+                    peer
+                ));
+                poll_fn(|cx| poll_phase(open.as_mut(), cx)).await
+            }
+            (Goal::Tcp(..) | Goal::Echo(_), _) => None,
+        };
+        if udp.is_some() {
+            esp_println::println!("TAILTEC UDP STANDBY READY");
+        }
+
+        {
+            let mut publication = pin!(publisher.publish(LocalNetworkInfo {
+                endpoint: udp.as_ref().map(|udp| udp.local),
+                stun_endpoint: udp.as_ref().and_then(|udp| udp.external),
+                preferred_derp: Some(relay.region),
+                disco_key: Some(*discovery.public_key()),
+            }));
+            poll_fn(|cx| poll_phase(publication.as_mut(), cx)).await?;
+        }
+        esp_println::println!("TAILTEC DERP AUTHENTICATED");
+
+        let (mode, service_port) = match &goal {
+            Goal::Echo(mode) => (*mode, None),
+            Goal::Tcp(config, _) => (Mode::Connect, Some(config.service_port)),
+        };
+        let mut probe = RelayProbe {
+            relay: &relay,
+            peer,
+            live,
+            mode,
+            service_port,
+            time,
+            session: &session,
+            disco,
+            discovery,
+            autonomous,
+            local_node_key: identity.node_public_key(),
+            route: Route::new(Path::Derp),
+        };
+        let result = match goal {
+            Goal::Echo(_) => {
+                // Cancellation discards the entire connection, including partial TLS records.
+                let mut exchange = pin!(probe.exchange(connection, &mut frame.body));
+                with_timeout(
+                    PROBE_TIMEOUT,
+                    poll_fn(|cx| poll_phase(exchange.as_mut(), cx)),
+                )
+                .await
+                .map_err(|_| "DERP peer timeout")?
+            }
+            Goal::Tcp(config, packets) => {
+                // Flushing a frame publishes the TLS record to the TCP send queue.
+                // Only authenticated tunnel traffic uses this pipelined policy.
+                connection.set_flush_policy(FlushPolicy::Relaxed);
+                let exit = {
+                    let (reader, writer) = connection.split();
+                    let mut service = pin!(probe.serve_tcp(
+                        reader,
+                        writer,
+                        &mut frame,
+                        config,
+                        packets,
+                        udp.as_mut()
+                    ));
+                    poll_fn(|cx| poll_phase(service.as_mut(), cx)).await?
+                };
+                match exit {
+                    TcpExit::Complete => {
+                        drop(probe);
+                        let mut closing = pin!(close_transport(&mut connection_slot));
+                        poll_fn(|cx| poll_phase(closing.as_mut(), cx)).await
+                    }
+                    TcpExit::RelayLost => {
+                        // Neither half may outlive the failed transport, especially
+                        // after a canceled partial TLS record.
+                        let _ = connection_slot.take();
+                        drop(reader);
+                        drop(writer);
+                        socket.abort();
+                        drop(tls_rx);
+                        let mut direct = pin!(probe.continue_direct(config, packets, udp.as_mut()));
+                        // Give the runner a bounded chance to send the TCP reset
+                        // while the independently polled direct transfer continues.
+                        let result = select(
+                            with_timeout(ABORT_TIMEOUT, socket.flush()),
+                            poll_fn(|cx| poll_phase(direct.as_mut(), cx)),
+                        )
+                        .await;
+                        drop(socket);
+                        esp_println::println!("TAILTEC DERP TRANSPORT RELEASED");
+                        return match result {
+                            Either::First(_) => poll_fn(|cx| poll_phase(direct.as_mut(), cx)).await,
+                            Either::Second(result) => result,
+                        };
+                    }
                 }
             }
-        }
-    };
-    drop(udp);
-    drop(udp_buffers);
-    drop(tls_rx);
-    result
+        };
+        drop(udp);
+        drop(udp_buffers);
+        drop(tls_rx);
+        return result;
+    }
+}
+
+async fn record_relay_failure(socket: &mut TcpSocket<'_>, error: &'static str) {
+    esp_println::println!("TAILTEC DERP RELAY FAIL {}", error);
+    socket.abort();
+    let _ = with_timeout(ABORT_TIMEOUT, socket.flush()).await;
 }
 
 async fn authenticate_connection(
@@ -744,13 +815,11 @@ impl RelayProbe<'_> {
         let now = clock(self.time.0, self.time.1);
         self.live
             .with_snapshot(|map| {
-                let relay = if self.autonomous {
-                    Relay::in_region(map, self.relay.region)
-                } else {
-                    Relay::select(map, self.peer.peer_ip(), now.unix_secs)
-                };
                 if !self.peer.is_current(map, now)
-                    || relay.as_ref() != Some(self.relay)
+                    || !self.relay.is_current(map)
+                    || (!self.autonomous
+                        && Relay::peer_region(map, self.peer.peer_ip(), now.unix_secs)
+                            != Some(self.relay.region))
                     || map
                         .peer_for_ipv4(self.peer.peer_ip(), now.unix_secs)
                         .and_then(|peer| peer.disco_key)
