@@ -31,15 +31,29 @@ WIFI_JOIN = (
     f"{WIFI_PREFIX}embassy_futures::join::Join<tailtec_firmware::wifi::check::{{closure#0}}, "
     "tailtec_firmware::display::run::{closure#0}>>"
 )
+WIFI_XIAO = f"{WIFI_PREFIX}tailtec_firmware::wifi::check::{{closure#0}}>"
+WIFI_ROOT_POLLS = (WIFI_JOIN, WIFI_XIAO)
 WIFI_STORAGE = "tailtec_firmware::wifi::load_station_storage"
 WIFI_SAVE = "tailtec_firmware::wifi::check_and_save::{closure#0}"
 WIFI_INLINE_SERVE = "tailtec_firmware::wifi::serve::{closure#0}"
+WIFI_INLINE_DISPATCH = "tailtec_firmware::wifi::dispatch_command::{closure#0}"
+WIFI_PROFILE_WRITES = (
+    "<tailtec_firmware::storage::Storage>::slots",
+    "<tailtec_firmware::storage::Storage>::write_word",
+    "<tailtec_firmware::storage::Storage>::read_slot",
+)
+MAX_SAVE_FRAME = 6144
 WIFI_BUDGETS = {
     WIFI_POLLS["dispatch_command"]: 5120,
     WIFI_STORAGE: 5120,
-    WIFI_SAVE: 6144,
+    WIFI_SAVE: MAX_SAVE_FRAME,
+    WIFI_INLINE_DISPATCH: MAX_SAVE_FRAME,
 }
 MAX_WATCH_CHAIN = 7168
+WIFI_RECOVERY_ACTION = "<tailtec_firmware::wifi::retry::station::Recovery>::action"
+WIFI_STABLE = "tailtec_firmware::wifi::station_until_stable::{closure#0}"
+WIFI_CONTROL = "tailtec_firmware::wifi::check_control::{closure#0}"
+WIFI_CONTROLLER = "<esp_radio::wifi::WifiController>::"
 TUNNEL_POLL = (
     "tailtec_firmware::tunnel_bench::poll_one"
     "::<tailtec_firmware::control::tunnel::serve::{closure#0}>"
@@ -82,6 +96,7 @@ INLINE_DERP_CALLS = (
 )
 WG_INIT = "<tailtec_core::wireguard::Peer>::init_in"
 WG_REBIND = "<tailtec_core::wireguard::Peer>::rebind"
+WG_PEER_BACKEND = re.compile(r"tailtec_core::wireguard::PeerWithBackend<[^<>]+>")
 WG_X25519 = "wireguard_sans_io::crypto::x25519::x25519"
 DERP_FRAMES = (TUNNEL_POLL, DERP_ROUTE, DERP_POLL, WG_INIT, WG_REBIND, WG_X25519)
 # On the 24-lane relay, the TLS watermark reached the stack guard
@@ -143,12 +158,13 @@ def check(disassembly: str, symbol_table: str = "") -> dict[str, int]:
         raise ValueError("expected a linked Xtensa ELF")
     symbols = list(SYMBOL.finditer(disassembly))
     frames = {}
+    dispatch_targets = set()
     sizes = {int(address, 16): int(size, 16) for address, size in FUNCTION_SIZE.findall(symbol_table)}
     for i, symbol in enumerate(symbols):
         name = symbol[1]
         if not (
             name.startswith((*SERVICE_PREFIXES, WIFI_PREFIX))
-            or name in (WIFI_JOIN, WIFI_STORAGE, WIFI_SAVE, WIFI_INLINE_SERVE)
+            or name in (WIFI_JOIN, WIFI_STORAGE, WIFI_SAVE, WIFI_INLINE_SERVE, WIFI_INLINE_DISPATCH)
         ):
             continue
         if name in frames:
@@ -158,9 +174,32 @@ def check(disassembly: str, symbol_table: str = "") -> dict[str, int]:
         address = int(symbol[0].split()[0], 16)
         instructions = function_instructions(disassembly[start:end], address, sizes.get(address, 0))
         frames[name] = check_frame(name, instructions, WIFI_BUDGETS.get(name, MAX_FRAME))
-    for name in (SERVICE_POLL, WIFI_JOIN, WIFI_STORAGE, WIFI_SAVE, *WIFI_POLLS.values()):
+        if name == WIFI_POLLS["dispatch_command"]:
+            dispatch_targets = instruction_targets(instructions)
+    wifi_polls = dict(WIFI_POLLS)
+    xiao = WIFI_XIAO in frames
+    if xiao:
+        del wifi_polls["provision"]
+    # On XIAO the USB command is the only save call site. LTO can inline it
+    # into the dispatch poll body, then inline that body into the wrapper.
+    inlined_save = xiao and WIFI_SAVE not in frames
+    required = (SERVICE_POLL, WIFI_STORAGE, *wifi_polls.values())
+    if not inlined_save:
+        required += (WIFI_SAVE,)
+    for name in required:
         if name not in frames:
             raise ValueError(f"required stack frame symbol missing: {name}")
+    if inlined_save:
+        linked = {symbol[1] for symbol in symbols if int(symbol[0].split()[0], 16) in dispatch_targets}
+        combined = frames[WIFI_POLLS["dispatch_command"]]
+        if WIFI_INLINE_DISPATCH in frames:
+            if WIFI_INLINE_DISPATCH not in linked:
+                raise ValueError("XIAO dispatch poll is missing its linked Wi-Fi save body")
+            combined += frames[WIFI_INLINE_DISPATCH]
+        elif not set(WIFI_PROFILE_WRITES) <= linked:
+            raise ValueError("XIAO dispatch poll is missing its linked Wi-Fi profile writes")
+        if combined > MAX_SAVE_FRAME:
+            raise ValueError(f"XIAO dispatch and save is {combined} bytes (limit {MAX_SAVE_FRAME})")
     chain = watch_chain_size(frames)
     if chain > MAX_WATCH_CHAIN:
         raise ValueError(f"Wi-Fi watch poll chain is {chain} bytes (limit {MAX_WATCH_CHAIN})")
@@ -172,13 +211,13 @@ def derp_stack_frames(disassembly: str) -> tuple[dict[str, int], dict[str, int]]
     frames = {}
     probe_body = ""
     for i, symbol in enumerate(symbols):
-        name = symbol[1]
+        name = WG_PEER_BACKEND.sub("tailtec_core::wireguard::Peer", symbol[1])
         if name not in (*DERP_FRAMES, *PUBLICATION_FRAMES) and not name.startswith(DERP_PHASE):
             continue
         end = symbols[i + 1].start() if i + 1 < len(symbols) else len(disassembly)
         body = disassembly[symbol.end():end]
         prologue = INSTRUCTION.findall(body)[:12]
-        frames[name] = check_frame(name, prologue, 16 * 1024)
+        frames[name] = max(frames.get(name, 0), check_frame(symbol[1], prologue, 16 * 1024))
         if name == DERP_POLL:
             probe_body = body
     application_publishes = DERP_SERVICE_POLL in frames
@@ -244,6 +283,22 @@ def function_instructions(body: str, address: int, size: int) -> list[tuple[str,
     ]
 
 
+def instruction_targets(instructions: list[tuple[str, str]]) -> set[int]:
+    # LLVM uses literal loads for resolved indirect call targets. Treat
+    # linked function addresses loaded this way as potential callees.
+    targets = set()
+    for opcode, operands in instructions:
+        if opcode == "l32r":
+            target = LITERAL_TARGET.search(operands)
+        elif opcode in ("call0", "call4", "call8", "call12"):
+            target = DIRECT_CALL.match(operands.strip())
+        else:
+            continue
+        if target:
+            targets.add(int(target[1], 16))
+    return targets
+
+
 def linked_functions(
     disassembly: str, symbols: list[re.Match[str]], symbol_table: str = "",
 ) -> dict[int, LinkedFunction]:
@@ -253,20 +308,29 @@ def linked_functions(
         address = int(symbol[0].split()[0], 16)
         end = symbols[i + 1].start() if i + 1 < len(symbols) else len(disassembly)
         instructions = function_instructions(disassembly[symbol.end():end], address, sizes.get(address, 0))
-        # LLVM uses literal loads for resolved indirect call targets. Treat
-        # linked function addresses loaded this way as potential callees.
-        targets = set()
-        for opcode, operands in instructions:
-            if opcode == "l32r":
-                target = LITERAL_TARGET.search(operands)
-            elif opcode in ("call0", "call4", "call8", "call12"):
-                target = DIRECT_CALL.match(operands.strip())
-            else:
-                continue
-            if target:
-                targets.add(int(target[1], 16))
-        functions[address] = LinkedFunction(symbol[1], instructions, targets)
+        functions[address] = LinkedFunction(symbol[1], instructions, instruction_targets(instructions))
     return functions
+
+
+def tls_owned_symbol(name: str) -> bool:
+    if name.startswith(("embedded_tls::", "<embedded_tls::", "<&embedded_tls::", "<&mut embedded_tls::")):
+        return True
+    trait_owner = " as embedded_tls::"
+    if not name.startswith("<") or trait_owner not in name:
+        return False
+    # A trait implementation can belong to TLS even if its self type does
+    # not. Only inspect the outer self-type boundary, not generic arguments.
+    depth = 0
+    for index, character in enumerate(name):
+        if character == "<":
+            depth += 1
+        elif character == ">" and name[index - 1] != "-":
+            depth -= 1
+            if depth == 0:
+                break
+        elif depth == 1 and name.startswith(trait_owner, index):
+            return True
+    return False
 
 
 def linked_phase_budget(
@@ -284,10 +348,16 @@ def linked_phase_budget(
             raise ValueError(f"recursive linked DERP call path at {name}")
         frame = check_frame(name, instructions, 16 * 1024)
         visiting.add(address)
-        tls = address != root and "embedded_tls::" in name
+        # A wrapper contributes its frame to both paths, but a reference to
+        # TLS in its generic arguments cannot make all its branches TLS.
+        tls = address != root and tls_owned_symbol(name)
         peak, tls_peak = frame, 0
         if address != root:
-            covered.update(marker for marker in required if marker in name)
+            comparable = WG_PEER_BACKEND.sub("tailtec_core::wireguard::Peer", name)
+            covered.update(
+                marker for marker in required
+                if marker in comparable and (marker != QUEUED_TLS_FLUSH or tls)
+            )
         for child in sorted(targets & functions.keys()):
             if any(skip in functions[child].name for skip in NON_ROUTE_CALLS):
                 continue
@@ -354,7 +424,7 @@ MAP_HTTPS_OUTER = (
     r"^<esp_rtos::embassy::Executor>::run::<",
     r"^<esp_rtos::embassy::Executor>::run_inner::<",
     r"^<embassy_executor::raw::TaskStorage<tailtec_firmware::__main::.*>::poll$",
-    "^" + re.escape(WIFI_JOIN) + "$",
+    "^(?:" + "|".join(map(re.escape, WIFI_ROOT_POLLS)) + ")$",
     "^" + re.escape(WIFI_POLLS["serve"]) + "$",
     "^" + re.escape(WIFI_POLLS["watch_map"]) + "$",
     "^" + re.escape(WIFI_POLLS["poll_map"]) + "$",
@@ -434,6 +504,7 @@ MAX_INTERMEDIATE_CERTS = 6
 
 def linked_named_path(
     functions: dict[int, LinkedFunction], stages: tuple[str, ...], parent: Optional[int] = None,
+    *, route: str = "map HTTPS",
 ) -> list[int]:
     path = []
     for marker in stages:
@@ -441,10 +512,88 @@ def linked_named_path(
         matches = [address for address in candidates if re.search(marker, functions[address].name)]
         if len(matches) != 1:
             origin = "ELF" if parent is None else functions[parent].name
-            raise ValueError(f"expected one map HTTPS path matching {marker} from {origin}")
+            raise ValueError(f"expected one {route} path matching {marker} from {origin}")
         parent = matches[0]
         path.append(parent)
     return path
+
+
+def wifi_recovery_stack_budget(
+    disassembly: str, symbol_table: str, *, required: bool = False,
+) -> Optional[int]:
+    symbols = list(SYMBOL.finditer(disassembly))
+    names = {symbol[1] for symbol in symbols}
+    control_poll = f"{WIFI_PREFIX}{WIFI_CONTROL}>"
+    if not {WIFI_RECOVERY_ACTION, WIFI_STABLE, control_poll} & names:
+        if required:
+            raise ValueError("missing linked XIAO Wi-Fi recovery")
+        return None
+
+    functions = linked_functions(disassembly, symbols, symbol_table)
+
+    def path(*names: str, parent: Optional[int] = None) -> list[int]:
+        stages = tuple(f"^{re.escape(name)}$" for name in names)
+        return linked_named_path(functions, stages, parent, route="XIAO Wi-Fi recovery")
+
+    def outlined(name: str, parent: int) -> list[int]:
+        if name in names:
+            return path(name, parent=parent)
+        return []
+
+    def size(addresses: list[int]) -> int:
+        return sum(check_frame(functions[a].name, functions[a].instructions, MAX_FRAME) for a in addresses)
+
+    outer = path(WIFI_XIAO, WIFI_POLLS["serve"])
+    serve = outer[-1]
+    firmware_restart = outlined("tailtec_firmware::wifi::restart_station", serve)
+    dhcp_parent = firmware_restart[-1] if firmware_restart else serve
+    radio_restart = outlined(WIFI_CONTROLLER + "restart_station", dhcp_parent)
+    restart_parent = radio_restart[-1] if radio_restart else dhcp_parent
+
+    # LTO can inline restart in serve. Require the synchronous radio phases
+    # under that branch and the separate cancellable association and link polls.
+    radio_config = (
+        (WIFI_CONTROLLER + "apply_sta_config", "esp_wifi_set_config"),
+        (WIFI_CONTROLLER + "apply_protocols", "esp_wifi_set_protocols"),
+    )
+    # When stop_impl is inlined, its frame is part of the restart caller.
+    stop_wrapper = outlined(WIFI_CONTROLLER + "stop_impl", restart_parent)
+    stop_parent = stop_wrapper[-1] if stop_wrapper else restart_parent
+    stop_path = stop_wrapper + path("esp_wifi_stop", parent=stop_parent)
+    restart_paths = (
+        (WIFI_CONTROLLER + "discard_station_rx",),
+        ("esp_wifi_set_mode",),
+        *radio_config,
+        ("esp_wifi_start",),
+    )
+    restart_peak = size(firmware_restart + radio_restart) + max(
+        size(stop_path), *(size(path(*stages, parent=restart_parent)) for stages in restart_paths)
+    )
+    dhcp = ("<embassy_net::Stack>::set_config_v4", "<embassy_net::Inner>::set_config_v4")
+    configure = path(
+        WIFI_POLLS["reconnect"], "tailtec_firmware::wifi::configure_station::{closure#0}", parent=serve
+    )
+    associate = WIFI_CONTROLLER + "associate_station::{closure#0}"
+    recovery_paths = (
+        ("tailtec_firmware::wifi::disconnect::{closure#0}", "esp_wifi_disconnect_internal"),
+        (associate, "esp_wifi_connect_internal"),
+        *((associate, *stages) for stages in radio_config),
+        dhcp,
+    )
+    association_peak = size(configure) + max(
+        size(path(*stages, parent=configure[-1])) for stages in recovery_paths
+    )
+    budget = size(outer) + max(
+        restart_peak,
+        association_peak,
+        size(outlined(WIFI_RECOVERY_ACTION, serve)),
+        size(firmware_restart + path(*dhcp, parent=dhcp_parent)),
+        size(path(WIFI_STABLE, "tailtec_firmware::wifi::wait_station_down::{closure#0}", parent=serve)),
+        size(path(control_poll, WIFI_CONTROL, parent=serve)),
+    )
+    if budget > MAX_WATCH_CHAIN:
+        raise ValueError(f"XIAO Wi-Fi recovery poll chain is {budget} bytes (limit {MAX_WATCH_CHAIN})")
+    return budget
 
 
 def map_https_stack_budget(disassembly: str, symbol_table: str) -> dict[str, int]:
@@ -486,11 +635,14 @@ def cpu0_stack_reserve(symbol_table: str) -> int:
 
 
 def watch_chain_size(frames: dict[str, int]) -> int:
+    roots = [frames[name] for name in WIFI_ROOT_POLLS if name in frames]
+    if len(roots) != 1:
+        raise ValueError("expected one Wi-Fi root poll for Heltec or XIAO")
     # The map and peer are polled one after the other from the same watcher.
     serve, watch, peer, netmap = (
         frames[WIFI_POLLS[name]] for name in ("serve", "watch_map", "probe_peer", "poll_map")
     )
-    return frames[WIFI_JOIN] + serve + watch + max(peer, netmap)
+    return roots[0] + serve + watch + max(peer, netmap)
 
 
 def check_frame(name: str, instructions: list[tuple[str, str]], limit: int) -> int:
@@ -531,6 +683,9 @@ def main() -> int:
         "--require-control-map", action="store_true",
         help="check linked control map HTTPS stack paths through initial RSA certificate verification",
     )
+    parser.add_argument(
+        "--require-station-recovery", action="store_true", help="require linked XIAO Wi-Fi recovery paths"
+    )
     args = parser.parse_args()
     try:
         result = subprocess.run(
@@ -549,6 +704,9 @@ def main() -> int:
         standby = standby_stack_budget(
             result.stdout, outer, required=args.require_standby, symbol_table=table.stdout
         )
+        recovery = wifi_recovery_stack_budget(
+            result.stdout, table.stdout, required=args.require_station_recovery
+        )
         map_https = map_https_stack_budget(result.stdout, table.stdout) if args.require_control_map else {}
     except subprocess.CalledProcessError as error:
         print(error.stderr.strip() or str(error), file=sys.stderr)
@@ -559,6 +717,8 @@ def main() -> int:
     service = [frame for name, frame in frames.items() if name.startswith(SERVICE_PREFIXES)]
     print(f"Checked {len(service)} service poll frames. Largest is {max(service)} bytes (limit {MAX_FRAME}).")
     print(f"Wi-Fi watch poll chain is {watch_chain_size(frames)} bytes (limit {MAX_WATCH_CHAIN}).")
+    if recovery is not None:
+        print(f"Linked XIAO Wi-Fi recovery poll chain is {recovery} bytes (limit {MAX_WATCH_CHAIN}).")
     print(
         f"CPU0 reserve {reserve} bytes. DERP poll {derp_frames[DERP_POLL]} bytes. "
         f"Estimated DERP TLS {tls}, WireGuard init {init}, and rebind {rebind} bytes."
@@ -569,7 +729,7 @@ def main() -> int:
     if map_https:
         estimates = ", ".join(f"{phase} {size}" for phase, size in map_https.items())
         print(f"Linked control map HTTPS estimates in bytes: {estimates}.")
-    budget = max(tls, init, rebind, *standby.values(), *map_https.values()) + STACK_MARGIN
+    budget = max(tls, init, rebind, recovery or 0, *standby.values(), *map_https.values()) + STACK_MARGIN
     if budget > reserve:
         print(f"CPU0 stack requires {budget} bytes including margin, has {reserve}.", file=sys.stderr)
         return 1

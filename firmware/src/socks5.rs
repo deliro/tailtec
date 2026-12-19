@@ -1,3 +1,10 @@
+#[path = "socks5/listener_poll.rs"]
+mod listener_poll;
+
+#[cfg_attr(
+    not(target_arch = "xtensa"),
+    allow(unexpected_cfgs, reason = "Host tests share this firmware module.")
+)]
 #[path = "socks5/send_window.rs"]
 mod send_window;
 
@@ -7,7 +14,7 @@ use core::{
     net::{Ipv4Addr, SocketAddrV4},
     pin::{Pin, pin},
     sync::atomic::{AtomicU32, Ordering},
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 
 use allocator_api2::boxed::Box;
@@ -23,11 +30,13 @@ use embassy_net::{
 use embassy_sync::waitqueue::{MultiWakerRegistration, WakerRegistration};
 use embassy_time::{Duration, Instant, Timer, with_deadline, with_timeout};
 use heapless::Vec;
-use tailtec_core::socks5::{Destination, Event, Method, Parser, Reply};
+use listener_poll::{Dispatch, GROUP_SIZE, Listener, poll_lanes};
+use send_window::{Connection, Demand, Flow, Mode, ReclaimProgress};
+use tailtec_core::socks5::{Destination, Event, Greeting, Method, Parser, Reply};
 
 use crate::{
     control::{direct::clock, map::LiveMap},
-    network_status::{SOCKS_CAPACITY, SocksSession},
+    network_status::{MAX_SOCKS_CAPACITY, SOCKS_CAPACITY, SocksSession},
 };
 
 const RELAY_STEPS_PER_POLL: usize = 4;
@@ -47,6 +56,11 @@ const PEER_CHANGED: &str = "SOCKS listener peer changed";
 const DIRECT_OVERLAY_TX_BYTES: usize = 2560;
 const COMPACT_OVERLAY_TX_BYTES: usize = 640;
 const FAST_LANES: usize = 4;
+const COMPACT_GROUP: usize = FAST_LANES.div_ceil(GROUP_SIZE);
+#[cfg(target_arch = "xtensa")]
+#[cfg(feature = "xiao-psram-cap32")]
+const EXTRA_GROUP: usize =
+    COMPACT_GROUP + (SOCKS_CAPACITY as usize - FAST_LANES).div_ceil(GROUP_SIZE);
 const DOWNLOAD_LOAN_BYTES: usize = 5760;
 pub const SHARED_ARENA_BYTES: usize = (24_usize * 1024).saturating_sub(DOWNLOAD_LOAN_BYTES);
 const SHARED_FAST_OVERLAY_TX_BYTES: usize = 4 * 1024;
@@ -60,7 +74,7 @@ const PREPARATIONS_IN_FLIGHT: u8 = 8;
 struct PreparationPool {
     in_flight: Cell<u8>,
     next_ticket: Cell<u32>,
-    waiting: RefCell<Vec<u32, { SOCKS_CAPACITY as usize }>>,
+    waiting: RefCell<Vec<u32, MAX_SOCKS_CAPACITY>>,
     waker: RefCell<WakerRegistration>,
 }
 
@@ -195,7 +209,7 @@ pub struct Config<'a> {
 pub struct Activity {
     peer: Cell<Ipv4Addr>,
     generation: Cell<u32>,
-    listeners: RefCell<MultiWakerRegistration<{ SOCKS_CAPACITY as usize }>>,
+    listeners: RefCell<MultiWakerRegistration<MAX_SOCKS_CAPACITY>>,
     clients: Cell<u8>,
     preparations: PreparationPool,
     send_windows: send_window::Arbiter,
@@ -350,6 +364,14 @@ pub enum OverlayWindow<'a> {
         overlay_tx: &'a mut [u8],
         outer_rx: &'a mut [u8],
     },
+    #[cfg(target_arch = "xtensa")]
+    #[cfg(feature = "xiao-psram-full-test")]
+    Duplex {
+        overlay_rx: &'a mut [u8],
+        overlay_tx: &'a mut [u8],
+        outer_rx: &'a mut [u8],
+        outer_tx: &'a mut [u8],
+    },
 }
 
 impl OverlayWindow<'_> {
@@ -367,6 +389,19 @@ impl OverlayWindow<'_> {
                 overlay_tx,
                 outer_rx,
             },
+            #[cfg(target_arch = "xtensa")]
+            #[cfg(feature = "xiao-psram-full-test")]
+            Self::Duplex {
+                overlay_rx,
+                overlay_tx,
+                outer_rx,
+                outer_tx,
+            } => OverlayWindow::Duplex {
+                overlay_rx,
+                overlay_tx,
+                outer_rx,
+                outer_tx,
+            },
         }
     }
 }
@@ -379,9 +414,13 @@ pub async fn serve<
     mut config: Config<'_>,
     overlay_window: OverlayWindow<'_>,
 ) -> Result<Outcome, &'static str> {
-    serve_with::<RX_BYTES, TX_BYTES, OVERLAY_FIXED_BYTES>(&mut config, overlay_window).await
+    serve_with::<RX_BYTES, TX_BYTES, OVERLAY_FIXED_BYTES>(&mut config, overlay_window, None).await
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "The optional buffer leases and both sockets share the lifetime of one SOCKS session."
+)]
 async fn serve_with<
     const RX_BYTES: usize,
     const TX_BYTES: usize,
@@ -389,6 +428,7 @@ async fn serve_with<
 >(
     config: &mut Config<'_>,
     overlay_window: OverlayWindow<'_>,
+    listener: Option<Listener<'_>>,
 ) -> Result<Outcome, &'static str> {
     config.check_interfaces()?;
     let expected = if config.activity.is_some() {
@@ -401,12 +441,28 @@ async fn serve_with<
         reason = "The statically allocated proxy task stores the fixed overlay TCP window."
     )]
     let mut fixed_window = [0; OVERLAY_FIXED_BYTES];
-    let (client_rx, client_tx, outer_rx, download_loan) = match overlay_window {
-        OverlayWindow::Receive(leased) => (leased, fixed_window.as_mut_slice(), None, false),
-        OverlayWindow::Transmit(leased) => (fixed_window.as_mut_slice(), leased, None, false),
-        OverlayWindow::TransmitWithDownloadLoan(leased) => {
-            (fixed_window.as_mut_slice(), leased, None, true)
-        }
+    let (client_rx, client_tx, outer_rx, outer_tx, window_mode) = match overlay_window {
+        OverlayWindow::Receive(leased) => (
+            leased,
+            fixed_window.as_mut_slice(),
+            None,
+            None,
+            Mode::Legacy,
+        ),
+        OverlayWindow::Transmit(leased) => (
+            fixed_window.as_mut_slice(),
+            leased,
+            None,
+            None,
+            Mode::Legacy,
+        ),
+        OverlayWindow::TransmitWithDownloadLoan(leased) => (
+            fixed_window.as_mut_slice(),
+            leased,
+            None,
+            None,
+            Mode::LegacyDownload,
+        ),
         OverlayWindow::Expanded {
             overlay_tx,
             outer_rx,
@@ -414,8 +470,26 @@ async fn serve_with<
             fixed_window.as_mut_slice(),
             overlay_tx,
             Some(outer_rx),
-            false,
+            None,
+            Mode::Legacy,
         ),
+        #[cfg(target_arch = "xtensa")]
+        #[cfg(feature = "xiao-psram-full-test")]
+        OverlayWindow::Duplex {
+            overlay_rx,
+            overlay_tx,
+            outer_rx,
+            outer_tx,
+        } => (overlay_rx, overlay_tx, Some(outer_rx), Some(outer_tx), {
+            #[cfg(feature = "xiao-psram-adaptive")]
+            if crate::psram_windows::adaptive::available() {
+                Mode::Adaptive
+            } else {
+                Mode::Legacy
+            }
+            #[cfg(not(feature = "xiao-psram-adaptive"))]
+            Mode::Legacy
+        }),
     };
     let mut client = TcpSocket::new(config.overlay, client_rx, client_tx);
     // A short proxy write can use the remaining window while a full
@@ -450,7 +524,21 @@ async fn serve_with<
             (None, None) => pending().await,
         }
     };
-    let accepted = match select(revoked, incoming).await {
+    let accepted = {
+        let mut accepting = pin!(select(revoked, incoming));
+        poll_fn(|cx| {
+            // Only accept and listener peer changes use the group waker.
+            // Active sessions share the original task waker with DNS and the
+            // adaptive send-window arbiter, both of which keep a single waiter.
+            if let Some(listener) = listener {
+                listener.poll(accepting.as_mut())
+            } else {
+                accepting.as_mut().poll(cx)
+            }
+        })
+        .await
+    };
+    let accepted = match accepted {
         // Drop the old socket immediately, including a half-open SYN.
         // A new listener can bind before the overlay runner consumes input.
         Either::First(PEER_CHANGED) => return Err(PEER_CHANGED),
@@ -479,13 +567,13 @@ async fn serve_with<
     let mut outgoing = TcpSocket::new(
         config.outer,
         outer_rx.unwrap_or(&mut outgoing_rx),
-        &mut outgoing_tx,
+        outer_tx.unwrap_or(&mut outgoing_tx),
     );
     outgoing.set_nagle_enabled(config.activity.is_none());
     outgoing.set_timeout(Some(IDLE_TIMEOUT));
     let outcome = match select(
         config.revoked(&key),
-        session(config, &mut client, &mut outgoing, download_loan),
+        session(config, &mut client, &mut outgoing, window_mode),
     )
     .await
     {
@@ -505,10 +593,38 @@ pub async fn serve_lane<
     const TX_BYTES: usize,
     const OVERLAY_FIXED_BYTES: usize,
 >(
+    config: Config<'_>,
+    cases: &[&str],
+    overlay_window: OverlayWindow<'_>,
+) -> Result<(), &'static str> {
+    serve_scheduled_lane::<RX_BYTES, TX_BYTES, OVERLAY_FIXED_BYTES>(
+        config,
+        cases,
+        overlay_window,
+        None,
+    )
+    .await
+}
+
+async fn serve_scheduled_lane<
+    const RX_BYTES: usize,
+    const TX_BYTES: usize,
+    const OVERLAY_FIXED_BYTES: usize,
+>(
     mut config: Config<'_>,
     cases: &[&str],
     mut overlay_window: OverlayWindow<'_>,
+    listener: Option<Listener<'_>>,
 ) -> Result<(), &'static str> {
+    #[cfg(target_arch = "xtensa")]
+    #[cfg(feature = "xiao-psram-windows")]
+    let mut expanded = config.activity.and_then(|_| {
+        #[cfg(feature = "xiao-psram-cap32")]
+        if matches!(&overlay_window, OverlayWindow::Duplex { .. }) {
+            return None;
+        }
+        crate::psram_windows::lease()
+    });
     let mut cases = cases.iter();
     loop {
         let case = if config.activity.is_some() {
@@ -519,9 +635,14 @@ pub async fn serve_lane<
             return Ok(());
         };
         let result = {
+            let window = overlay_window.reborrow();
+            #[cfg(target_arch = "xtensa")]
+            #[cfg(feature = "xiao-psram-windows")]
+            let window = expanded.as_mut().map_or(window, |lease| lease.window());
             let mut session = pin!(serve_with::<RX_BYTES, TX_BYTES, OVERLAY_FIXED_BYTES>(
                 &mut config,
-                overlay_window.reborrow()
+                window,
+                listener
             ));
             poll_fn(|cx| poll_session(session.as_mut(), cx)).await
         };
@@ -561,6 +682,10 @@ pub async fn serve_lane<
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "The buffer leases and explicit pinning of all SRAM lanes share one lifetime."
+)]
 pub async fn serve_autonomous(
     config: Config<'_>,
     overlay_tx: &mut [u8],
@@ -609,23 +734,39 @@ pub async fn serve_autonomous(
         .chunks_exact_mut(compact_bytes)
         .chain(additional_compact.chunks_exact_mut(compact_bytes))
         .chain(reserved.chunks_exact_mut(compact_bytes));
-    let fast_lane = serve_lane::<1536, 1280, 1280>;
-    let compact_lane = serve_lane::<1536, 256, 480>;
+    #[cfg(target_arch = "xtensa")]
+    let optimize_idle = cfg!(feature = "xiao-psram-adaptive-cap64");
+    #[cfg(not(target_arch = "xtensa"))]
+    let optimize_idle = false;
+    let dispatch = if optimize_idle && config.activity.is_some() {
+        Dispatch::claim()
+    } else {
+        None
+    };
+    let listener = |index| {
+        dispatch
+            .as_ref()
+            .and_then(|dispatch| dispatch.listener(index))
+    };
+    let fast_lane = serve_scheduled_lane::<1536, 1280, 1280>;
+    let compact_lane = serve_scheduled_lane::<1536, 256, 480>;
+    let mut compact_slots = (COMPACT_GROUP.saturating_mul(GROUP_SIZE))..;
     // Pin every lane in the Embassy future so polling moves only references.
     macro_rules! lane {
         ($lane:ident, $buffers:ident) => {
             pin!($lane(
                 config,
                 &[],
-                OverlayWindow::Transmit($buffers.next().ok_or("SOCKS transmit buffers")?)
+                OverlayWindow::Transmit($buffers.next().ok_or("SOCKS transmit buffers")?),
+                compact_slots.next().and_then(listener)
             ))
         };
     }
     let mut fast: [_; FAST_LANES] = [
-        pin!(fast_lane(config, &[], first)),
-        pin!(fast_lane(config, &[], second)),
-        pin!(fast_lane(config, &[], third)),
-        pin!(fast_lane(config, &[], fourth)),
+        pin!(fast_lane(config, &[], first, listener(0))),
+        pin!(fast_lane(config, &[], second, listener(1))),
+        pin!(fast_lane(config, &[], third, listener(2))),
+        pin!(fast_lane(config, &[], fourth, listener(3))),
     ];
     let mut compact: [_; SOCKS_CAPACITY as usize - FAST_LANES] = [
         lane!(compact_lane, compact),
@@ -649,14 +790,75 @@ pub async fn serve_autonomous(
         lane!(compact_lane, compact),
         lane!(compact_lane, compact),
     ];
-    match select(
-        poll_fn(|cx| poll_lanes(&mut fast, cx)),
-        poll_fn(|cx| poll_lanes(&mut compact, cx)),
-    )
-    .await
-    {
-        Either::First(result) | Either::Second(result) => result,
+    let base = poll_fn(|cx| {
+        if let Some(dispatch) = &dispatch {
+            dispatch.start_poll(cx.waker());
+        }
+        let dispatch = dispatch.as_ref();
+        if let Poll::Ready(result) = poll_lanes(&mut fast, dispatch, 0, cx, poll_pinned_lane) {
+            return Poll::Ready(result);
+        }
+        poll_lanes(&mut compact, dispatch, COMPACT_GROUP, cx, poll_pinned_lane)
+    });
+    #[cfg(target_arch = "xtensa")]
+    #[cfg(feature = "xiao-psram-cap32")]
+    if crate::psram_capacity::available() {
+        return match select(base, serve_extra(config, dispatch.as_ref())).await {
+            Either::First(result) | Either::Second(result) => result,
+        };
     }
+    base.await
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cfg(feature = "xiao-psram-cap32")]
+#[allow(
+    unsafe_code,
+    reason = "Listener guards are kept until the service is dropped."
+)]
+async fn serve_extra(config: Config<'_>, dispatch: Option<&Dispatch>) -> Result<(), &'static str> {
+    use crate::psram_capacity::{self, EXTRA_LANES, LANE_BYTES};
+
+    let mut lease = psram_capacity::LANES
+        .lease()
+        .unwrap_or_else(|| psram_capacity::fallback("listener storage"));
+    let (slots, _) = lease.storage().as_chunks_mut::<LANE_BYTES>();
+    let mut lanes: Vec<_, EXTRA_LANES> = Vec::new();
+    for (index, slot) in (EXTRA_GROUP.saturating_mul(GROUP_SIZE)..).zip(slots) {
+        let listener = dispatch.and_then(|dispatch| dispatch.listener(index));
+        let lane = psram_capacity::place(slot, serve_extra_lane(config, listener))
+            .unwrap_or_else(|| psram_capacity::fallback("listener size"));
+        if lanes.push(lane).is_err() {
+            psram_capacity::fallback("listener count");
+        }
+    }
+    esp_println::println!("TAILTEC SOCKS CAPACITY slots={}", psram_capacity::CAPACITY);
+    poll_fn(|cx| {
+        poll_lanes(
+            lanes.as_mut_slice(),
+            dispatch,
+            EXTRA_GROUP,
+            cx,
+            |lane, cx| {
+                // SAFETY: lanes owns every guard until service teardown, when it
+                // drops them before returning the storage to the PSRAM pool.
+                let future = unsafe { lane.pin() };
+                poll_session(future, cx)
+            },
+        )
+    })
+    .await
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cfg(feature = "xiao-psram-cap32")]
+async fn serve_extra_lane(
+    config: Config<'_>,
+    listener: Option<Listener<'_>>,
+) -> Result<(), &'static str> {
+    let mut windows = crate::psram_windows::lease()
+        .unwrap_or_else(|| crate::psram_capacity::fallback("listener windows"));
+    serve_scheduled_lane::<0, 0, 0>(config, &[], windows.window(), listener).await
 }
 
 fn fast_windows<'a>(
@@ -754,16 +956,8 @@ fn primary_fast_windows<'a>(
     ])
 }
 
-fn poll_lanes<F: Future<Output = Result<(), &'static str>>>(
-    lanes: &mut [Pin<&mut F>],
-    cx: &mut Context<'_>,
-) -> Poll<F::Output> {
-    for lane in lanes {
-        if let Poll::Ready(result) = poll_session(lane.as_mut(), cx) {
-            return Poll::Ready(result);
-        }
-    }
-    Poll::Pending
+fn poll_pinned_lane<F: Future>(lane: &mut Pin<&mut F>, cx: &mut Context<'_>) -> Poll<F::Output> {
+    poll_session(lane.as_mut(), cx)
 }
 
 // Keep the session's network stack frame separate from the lane's retry loop.
@@ -844,12 +1038,19 @@ async fn session(
     config: &Config<'_>,
     client: &mut TcpSocket<'_>,
     outgoing: &mut TcpSocket<'_>,
-    download_loan: bool,
+    window_mode: send_window::Mode,
 ) -> Result<Outcome, &'static str> {
     let deadline = Instant::now().saturating_add(HANDSHAKE_TIMEOUT);
     let prepared = async {
+        if let Err(rejection) = greet(client).await? {
+            return Ok(Err(rejection));
+        }
+        // Preconnected clients can stop either before or after method selection.
+        // Give them only the small greeting state and their existing TCP windows.
+        if !poll_fn(|cx| poll_input(client, cx)).await? {
+            return Ok(Err(Rejection::Closed));
+        }
         let _permit = if let Some(activity) = config.activity {
-            poll_fn(|cx| poll_initial_input(client, cx)).await?;
             match select(disconnected(client), activity.preparations.acquire()).await {
                 Either::First(()) => return Err("SOCKS client closed"),
                 Either::Second(permit) => Some(permit.map_err(|_| "SOCKS handshake queue")?),
@@ -885,13 +1086,14 @@ async fn session(
         }
     }
     let _active = SocksSession::established();
-    relay(client, outgoing, config.activity, download_loan)
+    relay(client, outgoing, config.activity, window_mode)
         .await
         .map(Outcome::Relayed)
 }
 
 struct RelayPrefix<'a, 'b> {
     stats: Stats,
+    connection: send_window::Connection,
     upload: &'a mut send_window::Demand<'b>,
     download: &'a mut send_window::Demand<'b>,
 }
@@ -903,15 +1105,23 @@ async fn splice_session(
     prefix: RelayPrefix<'_, '_>,
 ) -> Option<Result<Stats, &'static str>> {
     let mut session = client.try_splice(outgoing, splice).ok()?;
-    let (client_released, outgoing_released) = session.release_send_buffers();
-    prefix.upload.retire_for_splice(outgoing_released);
-    prefix.download.retire_for_splice(client_released);
+    let returned = session.release_send_buffers_by_side();
+    prefix
+        .upload
+        .retire_for_splice(returned.right, prefix.stats.uploaded);
+    prefix
+        .download
+        .retire_for_splice(returned.left, prefix.stats.downloaded);
     let mut stats = prefix.stats;
     stats.upload_window = prefix.upload.stats();
     stats.download_window = prefix.download.stats();
-    let id = SPLICE_ACTIVATIONS
-        .fetch_add(1, Ordering::Relaxed)
-        .wrapping_add(1);
+    let id = if prefix.connection.id() == 0 {
+        SPLICE_ACTIVATIONS
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
+    } else {
+        prefix.connection.id()
+    };
     let _log = SpliceLog { splice, id };
     esp_println::println!("TAILTEC SPLICE ATTACHED id={}", id);
     match session.wait().await {
@@ -929,17 +1139,20 @@ async fn splice_session(
     }
 }
 
-fn poll_initial_input(
-    client: &mut TcpSocket<'_>,
+fn poll_input(
+    socket: &mut TcpSocket<'_>,
     cx: &mut Context<'_>,
-) -> Poll<Result<(), &'static str>> {
-    if client.can_recv() {
-        return Poll::Ready(Ok(()));
+) -> Poll<Result<bool, &'static str>> {
+    if socket.can_recv() {
+        return Poll::Ready(Ok(true));
     }
+    // The empty ring stays empty until its runner is polled. A read
+    // distinguishes a clean FIN from a reset and registers the waker.
     let mut probe = [0];
-    match pin!(client.read(&mut probe)).poll(cx) {
+    match pin!(socket.read(&mut probe)).poll(cx) {
         Poll::Pending => Poll::Pending,
-        Poll::Ready(_) => Poll::Ready(Err("SOCKS client closed")),
+        Poll::Ready(Ok(0)) => Poll::Ready(Ok(false)),
+        Poll::Ready(_) => Poll::Ready(Err("SOCKS read")),
     }
 }
 
@@ -949,8 +1162,8 @@ async fn prepare(
     config: &Config<'_>,
     client: &mut TcpSocket<'_>,
 ) -> Result<Result<(u16, Vec<Ipv4Addr, MAX_ADDRESSES>), Rejection>, &'static str> {
-    let mut parser = Parser::new();
-    let negotiation = negotiate(client, &mut parser).await?;
+    let mut parser = Parser::after_greeting();
+    let negotiation = read_request(client, &mut parser).await?;
     if let Err(rejection) = negotiation {
         return Ok(Err(rejection));
     }
@@ -988,25 +1201,71 @@ enum Handshake {
     Close,
 }
 
-async fn negotiate(
+impl From<Event<'_>> for Handshake {
+    fn from(event: Event<'_>) -> Self {
+        match event {
+            Event::NeedMore => Self::NeedMore,
+            Event::Method(method) => Self::Method(method),
+            Event::Connect(_) => Self::Connect,
+            Event::Reject(reply) => Self::Reject(reply),
+            Event::Close => Self::Close,
+        }
+    }
+}
+
+async fn greet(socket: &mut TcpSocket<'_>) -> Result<Result<(), Rejection>, &'static str> {
+    let mut greeting = Greeting::new();
+    loop {
+        let event = poll_fn(|cx| {
+            poll_handshake(socket, cx, |input| {
+                input.map_or((0, Handshake::Close), |bytes| {
+                    let progress = greeting.feed(bytes);
+                    (progress.consumed, progress.event.into())
+                })
+            })
+        })
+        .await?;
+        match event {
+            Handshake::NeedMore => {}
+            Handshake::Method(method) => {
+                write_all(socket, &method.encode()).await?;
+                return Ok(if method == Method::NoAuth {
+                    Ok(())
+                } else {
+                    Err(Rejection::Method)
+                });
+            }
+            Handshake::Close => return Ok(Err(Rejection::Closed)),
+            Handshake::Connect | Handshake::Reject(_) => return Err("SOCKS greeting"),
+        }
+    }
+}
+
+async fn read_request(
     socket: &mut TcpSocket<'_>,
     parser: &mut Parser,
 ) -> Result<Result<(), Rejection>, &'static str> {
     loop {
-        match poll_fn(|cx| poll_handshake(socket, parser, cx)).await? {
-            Handshake::NeedMore => {}
-            Handshake::Method(method) => {
-                write_all(socket, &method.encode()).await?;
-                if method == Method::Unsupported {
-                    return Ok(Err(Rejection::Method));
+        let event = poll_fn(|cx| {
+            poll_handshake(socket, cx, |input| {
+                if let Some(bytes) = input {
+                    let progress = parser.feed(bytes);
+                    (progress.consumed, progress.event.into())
+                } else {
+                    (0, parser.end_of_input().into())
                 }
-            }
+            })
+        })
+        .await?;
+        match event {
+            Handshake::NeedMore => {}
             Handshake::Connect => return Ok(Ok(())),
             Handshake::Reject(reply) => {
                 write_all(socket, &reply.encode(None)).await?;
                 return Ok(Err(Rejection::Reply(reply)));
             }
             Handshake::Close => return Ok(Err(Rejection::Closed)),
+            Handshake::Method(_) => return Err("SOCKS request"),
         }
     }
 }
@@ -1014,34 +1273,14 @@ async fn negotiate(
 #[inline(never)]
 fn poll_handshake(
     socket: &mut TcpSocket<'_>,
-    parser: &mut Parser,
     cx: &mut Context<'_>,
+    read: impl FnOnce(Option<&[u8]>) -> (usize, Handshake),
 ) -> Poll<Result<Handshake, &'static str>> {
-    if !socket.can_recv() {
-        // The empty ring stays empty until its runner is polled. read()
-        // distinguishes a clean FIN from a reset and registers the waker.
-        let mut probe = [0];
-        return match pin!(socket.read(&mut probe)).poll(cx) {
-            Poll::Ready(Ok(0)) => Poll::Ready(Ok(match parser.end_of_input() {
-                Event::Reject(reply) => Handshake::Reject(reply),
-                _ => Handshake::Close,
-            })),
-            Poll::Ready(_) => Poll::Ready(Err("SOCKS read")),
-            Poll::Pending => Poll::Pending,
-        };
+    if !ready!(poll_input(socket, cx))? {
+        return Poll::Ready(Ok(read(None).1));
     }
     // Keep any pipelined application bytes in the receive ring for the relay.
-    let read = socket.read_with(|bytes| {
-        let progress = parser.feed(bytes);
-        let event = match progress.event {
-            Event::NeedMore => Handshake::NeedMore,
-            Event::Method(method) => Handshake::Method(method),
-            Event::Connect(_) => Handshake::Connect,
-            Event::Reject(reply) => Handshake::Reject(reply),
-            Event::Close => Handshake::Close,
-        };
-        (progress.consumed, event)
-    });
+    let read = socket.read_with(|bytes| read(Some(bytes)));
     match pin!(read).poll(cx) {
         Poll::Ready(Ok(result)) => Poll::Ready(Ok(result)),
         Poll::Ready(Err(_)) => Poll::Ready(Err("SOCKS read")),
@@ -1053,21 +1292,32 @@ async fn dial(
     config: &Config<'_>,
     outgoing: &mut TcpSocket<'_>,
     port: u16,
-    addresses: Vec<Ipv4Addr, MAX_ADDRESSES>,
+    mut addresses: Vec<Ipv4Addr, MAX_ADDRESSES>,
 ) -> Result<SocketAddrV4, Reply> {
     let limit = Instant::now()
         .checked_add(CONNECT_TIMEOUT)
         .ok_or(Reply::GeneralFailure)?;
     let mut failure = Reply::ConnectionNotAllowed;
-    for ip in addresses {
+    addresses.retain(|ip| config.allowed_destination(*ip));
+    let mut addresses = addresses.into_iter();
+    while let Some(ip) = addresses.next() {
+        let now = Instant::now();
+        if now >= limit {
+            break;
+        }
+        // The local address may have changed during an earlier attempt.
         if !config.allowed_destination(ip) {
             continue;
         }
-        let attempt = limit.min(
-            Instant::now()
-                .checked_add(CONNECT_ATTEMPT)
-                .ok_or(Reply::GeneralFailure)?,
-        );
+        // Reserve time for every untried address when earlier attempts time out.
+        let attempts_left =
+            u32::try_from(addresses.len().saturating_add(1)).map_err(|_| Reply::GeneralFailure)?;
+        let budget = limit
+            .saturating_duration_since(now)
+            .checked_div(attempts_left)
+            .ok_or(Reply::GeneralFailure)?
+            .min(CONNECT_ATTEMPT);
+        let attempt = now.saturating_add(budget);
         let endpoint = (IpAddress::Ipv4(ip), port);
         match with_deadline(attempt, outgoing.connect(endpoint)).await {
             Ok(Ok(())) => {
@@ -1080,10 +1330,9 @@ async fn dial(
             _ => failure = Reply::HostUnreachable,
         }
         outgoing.abort();
-        let _ = with_deadline(limit, outgoing.flush()).await;
-        if Instant::now() >= limit {
-            break;
-        }
+        // ARP can block both the SYN and the RST. Use the same deadline
+        // for the connection attempt and its cleanup.
+        let _ = with_deadline(attempt, outgoing.flush()).await;
     }
     Err(failure)
 }
@@ -1212,55 +1461,102 @@ enum RelayProgress {
     Splice(&'static TcpSplice),
 }
 
+fn quiescent_splice(
+    candidate: Option<&'static TcpSplice>,
+    client: &TcpSocket<'_>,
+    outgoing: &TcpSocket<'_>,
+) -> Option<&'static TcpSplice> {
+    candidate.filter(|splice| {
+        splice.status() == TcpSpliceStatus::Idle
+            && client.is_splice_quiescent()
+            && outgoing.is_splice_quiescent()
+    })
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "Both directional demands, their socket borrows and the splice handoff share one relay lifetime."
+)]
 async fn relay(
     client: &mut TcpSocket<'_>,
     outgoing: &mut TcpSocket<'_>,
     activity: Option<&Activity>,
-    download_loan: bool,
+    window_mode: send_window::Mode,
 ) -> Result<Stats, &'static str> {
+    let adaptive = window_mode.is_adaptive();
     let arbiter = activity.map(|activity| &activity.send_windows);
     let mut candidate = activity.map(|activity| activity.splice);
     let mut upload = Direction::new();
     let mut download = Direction::new();
-    let mut upload_demand = send_window::Demand::new(arbiter, outgoing.send_capacity(), false);
-    let mut download_demand =
-        send_window::Demand::new(arbiter, client.send_capacity(), download_loan);
-    let client_port = client.remote_endpoint().map_or(0, |endpoint| endpoint.port);
+    let connection = Connection::new(window_mode, client);
+    let upload_mode = if adaptive { window_mode } else { Mode::Legacy };
+    let mut upload_demand = Demand::new(
+        outgoing.send_capacity(),
+        upload_mode,
+        connection,
+        Flow::Upload,
+    );
+    let mut download_demand = Demand::new(
+        client.send_capacity(),
+        window_mode,
+        connection,
+        Flow::Download,
+    );
+    upload_demand.connected(outgoing);
+    download_demand.connected(client);
     let mut idle_timer = None;
     loop {
         let progress = poll_fn(|cx| {
-            // A browser may open sockets before choosing one for its request.
-            // Only an application transfer can claim the shared splice.
-            if let Some(splice) = candidate
-                && (upload.forwarded != 0 || download.forwarded != 0)
-                && splice.status() == TcpSpliceStatus::Idle
-                && client.is_splice_quiescent()
-                && outgoing.is_splice_quiescent()
+            let relayed = upload.forwarded != 0 || download.forwarded != 0;
+            if !adaptive
+                && relayed
+                && let Some(splice) = quiescent_splice(candidate, client, outgoing)
             {
                 return Poll::Ready(Ok(RelayProgress::Splice(splice)));
             }
-            let upload_ready = upload_demand.poll_reclaim(outgoing, cx);
-            let download_ready = download_demand.poll_reclaim(client, cx);
+            let upload_reclaim =
+                upload_demand.poll_reclaim(outgoing, upload.forwarded, arbiter, cx)?;
+            let download_reclaim =
+                download_demand.poll_reclaim(client, download.forwarded, arbiter, cx)?;
+            // An idle prefix may be followed by a large transfer on the same
+            // CONNECT. On the adaptive path, offer splice after reclaim.
+            let splice_allowed = adaptive && upload_demand.eligible_for_splice(&download_demand);
+            if splice_allowed && let Some(splice) = quiescent_splice(candidate, client, outgoing) {
+                return Poll::Ready(Ok(RelayProgress::Splice(splice)));
+            }
             let result = (|| {
                 for _ in 0..RELAY_STEPS_PER_POLL {
-                    let up = if upload_ready {
-                        upload.poll_transfer(client, outgoing, cx)?
-                    } else {
-                        Poll::Pending
+                    let up = match upload_reclaim {
+                        ReclaimProgress::ForwardingAllowed => {
+                            upload.poll_transfer(client, outgoing, cx)?
+                        }
+                        ReclaimProgress::WaitingForRelease => Poll::Pending,
                     };
-                    let down = if download_ready {
-                        download.poll_transfer(outgoing, client, cx)?
-                    } else {
-                        Poll::Pending
+                    let down = match download_reclaim {
+                        ReclaimProgress::ForwardingAllowed => {
+                            download.poll_transfer(outgoing, client, cx)?
+                        }
+                        ReclaimProgress::WaitingForRelease => Poll::Pending,
                     };
                     if upload.finished && download.finished {
+                        if adaptive
+                            && (upload_demand.holds_extension()
+                                || download_demand.holds_extension())
+                        {
+                            // A FIN can be queued behind bytes still in the extension.
+                            return Poll::Pending;
+                        }
                         return Poll::Ready(Ok(RelayProgress::Complete));
                     }
                     if up.is_pending() && down.is_pending() {
                         upload.check_finished(client, cx)?;
                         download.check_finished(outgoing, cx)?;
                         if candidate.is_some_and(|splice| splice.status() == TcpSpliceStatus::Idle)
-                            && (upload.forwarded != 0 || download.forwarded != 0)
+                            && (if adaptive {
+                                splice_allowed
+                            } else {
+                                upload.forwarded != 0 || download.forwarded != 0
+                            })
                         {
                             // Acknowledgements that drain a prefix can make
                             // the pair eligible without any new incoming data.
@@ -1284,8 +1580,8 @@ async fn relay(
             // before this poll, hiding the next stall until the ring is refilled.
             // The existing policy timer also wakes idle sessions every 100 ms.
             if result.is_pending() {
-                upload_demand.observe(client, outgoing, upload.forwarded);
-                download_demand.observe(outgoing, client, download.forwarded);
+                upload_demand.observe(client, outgoing, upload.forwarded, arbiter, cx);
+                download_demand.observe(outgoing, client, download.forwarded, arbiter, cx);
             }
             result
         })
@@ -1293,7 +1589,7 @@ async fn relay(
         let stats = Stats {
             uploaded: upload.forwarded,
             downloaded: download.forwarded,
-            client_port,
+            client_port: connection.port,
             upload_window: upload_demand.stats(),
             download_window: download_demand.stats(),
         };
@@ -1304,6 +1600,7 @@ async fn relay(
                 // demand so every ordinary lane need not reserve space for it.
                 let prefix = RelayPrefix {
                     stats,
+                    connection,
                     upload: &mut upload_demand,
                     download: &mut download_demand,
                 };

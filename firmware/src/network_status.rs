@@ -1,8 +1,16 @@
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+#[cfg(not(feature = "headless-xiao"))]
+use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 pub const SOCKS_CAPACITY: u8 = 24;
+#[cfg(not(feature = "xiao-psram-cap32"))]
+pub const MAX_SOCKS_CAPACITY: usize = SOCKS_CAPACITY as usize;
+#[cfg(feature = "xiao-psram-cap32")]
+pub const MAX_SOCKS_CAPACITY: usize = crate::psram_capacity::CAPACITY;
 
+#[cfg(not(feature = "headless-xiao"))]
 static WIFI_READY: AtomicBool = AtomicBool::new(false);
+#[cfg(not(feature = "headless-xiao"))]
 static ACTIVE_PATH: AtomicU8 = AtomicU8::new(0);
 static ACTIVE_SOCKS: AtomicU8 = AtomicU8::new(0);
 
@@ -13,6 +21,7 @@ pub enum Path {
     Derp = 2,
 }
 
+#[cfg(not(feature = "headless-xiao"))]
 pub struct Snapshot {
     pub wifi_ready: bool,
     pub path: Option<Path>,
@@ -20,6 +29,7 @@ pub struct Snapshot {
     pub socks_capacity: u8,
 }
 
+#[cfg(not(feature = "headless-xiao"))]
 pub fn snapshot() -> Snapshot {
     let wifi_ready = WIFI_READY.load(Relaxed);
     let path = match ACTIVE_PATH.load(Relaxed) {
@@ -30,11 +40,16 @@ pub fn snapshot() -> Snapshot {
     Snapshot {
         wifi_ready,
         path,
-        socks_active: ACTIVE_SOCKS.load(Relaxed),
+        socks_active: socks_active(),
         socks_capacity: SOCKS_CAPACITY,
     }
 }
 
+pub fn socks_active() -> u8 {
+    ACTIVE_SOCKS.load(Relaxed)
+}
+
+#[cfg(not(feature = "headless-xiao"))]
 pub fn set_wifi_ready(ready: bool) {
     WIFI_READY.store(ready, Relaxed);
 }
@@ -42,6 +57,7 @@ pub fn set_wifi_ready(ready: bool) {
 // The service owns its displayed route, even when two transports are available.
 pub struct Route {
     path: Path,
+    #[cfg(not(feature = "headless-xiao"))]
     confirmed: bool,
 }
 
@@ -49,6 +65,7 @@ impl Route {
     pub const fn new(path: Path) -> Self {
         Self {
             path,
+            #[cfg(not(feature = "headless-xiao"))]
             confirmed: false,
         }
     }
@@ -58,12 +75,17 @@ impl Route {
         let changed = self.path != path;
         if changed {
             self.path = path;
-            self.confirmed = false;
+            #[cfg(not(feature = "headless-xiao"))]
+            {
+                self.confirmed = false;
+            }
         }
+        #[cfg(not(feature = "headless-xiao"))]
         self.confirm();
         changed
     }
 
+    #[cfg(not(feature = "headless-xiao"))]
     pub fn confirm(&mut self) {
         if !self.confirmed {
             self.confirmed = true;
@@ -72,6 +94,7 @@ impl Route {
     }
 }
 
+#[cfg(not(feature = "headless-xiao"))]
 impl Drop for Route {
     fn drop(&mut self) {
         if self.confirmed {

@@ -1,4 +1,4 @@
-"""Regression coverage for linked DERP and map HTTPS stack estimates."""
+"""Regression coverage for linked Wi-Fi, DERP and map HTTPS stack estimates."""
 
 from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
@@ -122,6 +122,48 @@ class StandbyPhaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unrecognized stack-pointer adjustment"):
             checker.check(disassembly, table.replace("00000003", "00000006"))
 
+    def test_xiao_wifi_root_polls_the_station_without_provisioning(self):
+        del self.frames[checker.WIFI_POLLS["provision"]]
+        with self.assertRaisesRegex(ValueError, "required stack frame symbol missing: .*provision"):
+            checker.check(self.disassembly())
+        self.frames[checker.WIFI_XIAO] = 128
+        del self.frames[checker.WIFI_JOIN]
+        frames = checker.check(self.disassembly())
+        self.assertEqual(checker.watch_chain_size(frames), 224)
+
+    def test_xiao_inlined_save_uses_linked_dispatch_frame_and_wrapper(self):
+        del self.frames[checker.WIFI_JOIN]
+        del self.frames[checker.WIFI_SAVE]
+        self.frames[checker.WIFI_XIAO] = 128
+        self.frames[checker.WIFI_INLINE_DISPATCH] = checker.MAX_SAVE_FRAME - 32
+        with self.assertRaisesRegex(ValueError, "missing its linked Wi-Fi save body"):
+            checker.check(self.disassembly())
+        self.calls[checker.WIFI_POLLS["dispatch_command"]] = [checker.WIFI_INLINE_DISPATCH]
+        checker.check(self.disassembly())
+        self.frames[checker.WIFI_INLINE_DISPATCH] += 16
+        with self.assertRaisesRegex(ValueError, "dispatch and save is .* bytes"):
+            checker.check(self.disassembly())
+
+    def test_xiao_dispatch_can_inline_the_entire_profile_save(self):
+        del self.frames[checker.WIFI_JOIN]
+        del self.frames[checker.WIFI_SAVE]
+        self.frames[checker.WIFI_XIAO] = 128
+        self.frames.update(dict.fromkeys(checker.WIFI_PROFILE_WRITES, 32))
+        dispatch = checker.WIFI_POLLS["dispatch_command"]
+        self.frames[dispatch] = checker.WIFI_BUDGETS[dispatch]
+        self.calls[dispatch] = list(checker.WIFI_PROFILE_WRITES)
+        self.assertEqual(checker.check(self.disassembly())[dispatch], self.frames[dispatch])
+        self.frames[dispatch] += 16
+        with self.assertRaisesRegex(ValueError, "dispatch_command.*stack frame is"):
+            checker.check(self.disassembly())
+        self.frames[dispatch] -= 16
+        for target in checker.WIFI_PROFILE_WRITES:
+            with self.subTest(target=target):
+                self.calls[dispatch].remove(target)
+                with self.assertRaisesRegex(ValueError, "missing its linked Wi-Fi profile writes"):
+                    checker.check(self.disassembly())
+                self.calls[dispatch].append(target)
+
     def test_pre_standby_firmware_requires_no_additional_phases(self):
         legacy = linked_disassembly({checker.DERP_POLL: 32}, {})
         self.assertEqual(checker.standby_stack_budget(legacy, 256), {})
@@ -133,6 +175,51 @@ class StandbyPhaseTests(unittest.TestCase):
             checker.standby_stack_budget(self.disassembly(), 256),
             {"UDP standby": 352, "direct continuation": 352, "queued relay": 832,
              "queued relay TLS": 832 + checker.DERP_TLS_ALLOWANCE},
+        )
+
+    def test_tls_allowance_follows_tls_owner_outside_generic_selector(self):
+        relay = self.roots["queued relay"]
+        selector = "<embassy_futures::select::Select<embedded_tls::Reader, Forward>>::poll"
+        forwarding = "tailtec_firmware::control::derp::tcp::forward_tcp"
+        tls_provider = "<Provider<fn() -> Token> as embedded_tls::CryptoProvider>::open::{closure#0}"
+        self.frames[selector] = 48
+        self.frames[forwarding] = 1408
+        self.frames[tls_provider] = 640
+        self.calls[selector] = [*self.calls[relay], forwarding, tls_provider]
+        self.calls[relay] = [selector]
+
+        budgets = checker.standby_stack_budget(self.disassembly(), 256)
+        self.assertEqual(budgets["queued relay"], 1776)
+        self.assertEqual(budgets["queued relay TLS"], 1008 + checker.DERP_TLS_ALLOWANCE)
+
+    def test_symbol_ownership_distinguishes_tls_functions_and_type_references(self):
+        tls_symbols = (
+            "embedded_tls::connection::read::{closure#0}",
+            "<embedded_tls::asynch::TlsReader<Socket>>::read::{closure#0}",
+            "<&mut embedded_tls::asynch::TlsWriter<Socket> as embedded_io_async::Write>::write",
+            "<Provider<fn() -> Token> as embedded_tls::CryptoProvider>::open",
+        )
+        wrapper_symbols = (
+            "<Select<embedded_tls::Reader, Forward>>::poll",
+            "<Select<<Provider as embedded_tls::CryptoProvider>::Token, Forward>>::poll",
+            "<Other<embedded_tls::Reader> as runtime::Future>::poll",
+        )
+        for name in tls_symbols:
+            with self.subTest(name=name):
+                self.assertTrue(checker.tls_owned_symbol(name))
+        for name in wrapper_symbols:
+            with self.subTest(name=name):
+                self.assertFalse(checker.tls_owned_symbol(name))
+
+    def test_generic_wireguard_peer_keeps_required_stack_paths(self):
+        dual_peer = "tailtec_core::wireguard::PeerWithBackend<tailtec_firmware::wg_dual::Dual>"
+        # The route fixtures use shorthand method markers as symbols.
+        legacy = self.disassembly().replace("<::Peer>::", "<<tailtec_core::wireguard::Peer>::")
+        diagnostic = legacy.replace("tailtec_core::wireguard::Peer>", dual_peer + ">")
+        self.assertEqual(checker.derp_stack_frames(legacy), checker.derp_stack_frames(diagnostic))
+        self.assertEqual(
+            checker.standby_stack_budget(legacy, 256),
+            checker.standby_stack_budget(diagnostic, 256),
         )
 
     def test_zero_copy_udp_links_dequeue_crypto_and_reply_from_the_receive_poll(self):
@@ -159,7 +246,11 @@ class StandbyPhaseTests(unittest.TestCase):
                 self.calls[checker.DERP_POLL].append(root)
 
     def test_unlinked_tls_writer_cannot_satisfy_queued_relay(self):
-        self.calls[self.roots["queued relay"]].remove(checker.QUEUED_TLS_FLUSH)
+        relay = self.roots["queued relay"]
+        self.calls[relay].remove(checker.QUEUED_TLS_FLUSH)
+        wrapper = f"<Other<{checker.QUEUED_TLS_FLUSH}Future>>::poll"
+        self.frames[wrapper] = 128
+        self.calls[relay].append(wrapper)
         with self.assertRaisesRegex(ValueError, "missing linked path: .*TlsWriter"):
             checker.standby_stack_budget(self.disassembly(), 256)
 
@@ -188,6 +279,100 @@ class StandbyPhaseTests(unittest.TestCase):
                 with redirect_stdout(StringIO()), redirect_stderr(errors):
                     self.assertEqual(checker.main(), 1)
         self.assertIn("CPU0 stack requires 14112 bytes including margin", errors.getvalue())
+
+
+class WifiRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        controller = checker.WIFI_CONTROLLER
+        self.serve = checker.WIFI_POLLS["serve"]
+        self.control_poll = f"{checker.WIFI_PREFIX}{checker.WIFI_CONTROL}>"
+        self.configure = "tailtec_firmware::wifi::configure_station::{closure#0}"
+        self.disconnect = "tailtec_firmware::wifi::disconnect::{closure#0}"
+        self.stop = controller + "stop_impl"
+        self.dhcp = "<embassy_net::Stack>::set_config_v4"
+        associate = controller + "associate_station::{closure#0}"
+        apply_config = controller + "apply_sta_config"
+        apply_protocols = controller + "apply_protocols"
+        self.radio_phases = [
+            self.stop, controller + "discard_station_rx", "esp_wifi_set_mode",
+            apply_config, apply_protocols, "esp_wifi_start",
+        ]
+        self.calls = {
+            checker.WIFI_XIAO: [self.serve],
+            self.serve: [checker.WIFI_POLLS["reconnect"], checker.WIFI_STABLE, self.control_poll,
+                         self.dhcp, *self.radio_phases],
+            checker.WIFI_POLLS["reconnect"]: [self.configure],
+            self.configure: [self.disconnect, associate, self.dhcp],
+            self.disconnect: ["esp_wifi_disconnect_internal"],
+            associate: ["esp_wifi_connect_internal", apply_config, apply_protocols],
+            checker.WIFI_STABLE: ["tailtec_firmware::wifi::wait_station_down::{closure#0}"],
+            self.control_poll: [checker.WIFI_CONTROL],
+            self.stop: ["esp_wifi_stop"],
+            apply_config: ["esp_wifi_set_config"],
+            apply_protocols: ["esp_wifi_set_protocols"],
+            self.dhcp: ["<embassy_net::Inner>::set_config_v4"],
+        }
+        self.frames = dict.fromkeys(self.calls, 32)
+        for targets in self.calls.values():
+            self.frames.update(dict.fromkeys(targets, 32))
+        self.frames[self.disconnect] = 128
+
+    def budget(self):
+        return checker.wifi_recovery_stack_budget(linked_disassembly(self.frames, self.calls), "")
+
+    def test_legacy_wifi_images_need_no_extra_recovery_paths(self):
+        disassembly = linked_disassembly({checker.WIFI_POLLS["reconnect"]: 32}, {})
+        self.assertIsNone(checker.wifi_recovery_stack_budget(disassembly, ""))
+
+    def test_strict_check_requires_linked_recovery_paths(self):
+        disassembly = linked_disassembly({checker.WIFI_POLLS["reconnect"]: 32}, {})
+        with self.assertRaisesRegex(ValueError, "missing linked XIAO Wi-Fi recovery"):
+            checker.wifi_recovery_stack_budget(disassembly, "", required=True)
+
+    def test_counts_nested_association_frames_and_outlined_restart(self):
+        self.assertEqual(self.budget(), 288)
+        firmware_restart = "tailtec_firmware::wifi::restart_station"
+        radio_restart = checker.WIFI_CONTROLLER + "restart_station"
+        self.frames.update({firmware_restart: 128, radio_restart: 256})
+        for callee in [self.dhcp, *self.radio_phases]:
+            self.calls[self.serve].remove(callee)
+        self.calls[self.serve].append(firmware_restart)
+        self.calls[firmware_restart] = [self.dhcp, radio_restart]
+        self.calls[radio_restart] = self.radio_phases
+        self.assertEqual(self.budget(), 512)
+
+    def test_inlined_stop_counts_hardware_frame_on_restart_path(self):
+        self.frames["esp_wifi_stop"] = 512
+        self.assertEqual(self.budget(), 608)
+
+        self.calls[self.serve].remove(self.stop)
+        self.calls[self.serve].append("esp_wifi_stop")
+        with self.assertRaisesRegex(ValueError, "expected one XIAO Wi-Fi recovery path.*stop_impl"):
+            self.budget()
+
+        del self.frames[self.stop]
+        del self.calls[self.stop]
+        self.assertEqual(self.budget(), 576)
+
+        self.calls[self.serve].remove("esp_wifi_stop")
+        self.calls[self.configure].append("esp_wifi_stop")
+        with self.assertRaisesRegex(ValueError, "expected one XIAO Wi-Fi recovery path.*esp_wifi_stop"):
+            self.budget()
+
+    def test_requires_linked_stop_start_and_association_paths(self):
+        for caller, callee in ((self.stop, "esp_wifi_stop"), (self.serve, "esp_wifi_start"),
+                               (self.configure, self.disconnect)):
+            with self.subTest(callee=callee):
+                self.calls[caller].remove(callee)
+                with self.assertRaisesRegex(ValueError, "expected one XIAO Wi-Fi recovery path"):
+                    self.budget()
+                self.calls[caller].append(callee)
+
+    def test_rejects_recovery_chain_above_watch_limit(self):
+        self.frames[self.configure] = checker.MAX_FRAME
+        self.frames[self.disconnect] = checker.MAX_FRAME
+        with self.assertRaisesRegex(ValueError, "XIAO Wi-Fi recovery poll chain is .* bytes"):
+            self.budget()
 
 
 class MapHttpsTests(unittest.TestCase):

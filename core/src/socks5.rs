@@ -85,13 +85,84 @@ pub struct Progress<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum Phase {
+enum GreetingPhase {
     Version,
     Count,
     Methods {
         remaining: u8,
         accepts_no_auth: bool,
     },
+    Closed,
+}
+
+/// The SOCKS5 method negotiation, without storage for a CONNECT request.
+pub struct Greeting(GreetingPhase);
+
+impl Default for Greeting {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Greeting {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(GreetingPhase::Version)
+    }
+
+    /// Consume greeting bytes up to the method selection or an invalid version.
+    pub fn feed(&mut self, input: &[u8]) -> Progress<'static> {
+        for (index, &byte) in input.iter().enumerate() {
+            let consumed = index.saturating_add(1);
+            let event = match self.0 {
+                GreetingPhase::Version if byte == VERSION => {
+                    self.0 = GreetingPhase::Count;
+                    continue;
+                }
+                GreetingPhase::Count if byte != 0 => {
+                    self.0 = GreetingPhase::Methods {
+                        remaining: byte,
+                        accepts_no_auth: false,
+                    };
+                    continue;
+                }
+                GreetingPhase::Methods {
+                    remaining: 1,
+                    accepts_no_auth,
+                } if accepts_no_auth || byte == 0 => {
+                    self.0 = GreetingPhase::Closed;
+                    return Progress {
+                        consumed,
+                        event: Event::Method(Method::NoAuth),
+                    };
+                }
+                GreetingPhase::Count | GreetingPhase::Methods { remaining: 1, .. } => {
+                    Event::Method(Method::Unsupported)
+                }
+                GreetingPhase::Methods {
+                    remaining,
+                    accepts_no_auth,
+                } => {
+                    self.0 = GreetingPhase::Methods {
+                        remaining: remaining.saturating_sub(1),
+                        accepts_no_auth: accepts_no_auth || byte == 0,
+                    };
+                    continue;
+                }
+                _ => Event::Close,
+            };
+            self.0 = GreetingPhase::Closed;
+            return Progress { consumed, event };
+        }
+        Progress {
+            consumed: input.len(),
+            event: Event::NeedMore,
+        }
+    }
+}
+
+enum Phase {
+    Greeting(Greeting),
     Request,
     Connected,
     Closed,
@@ -114,7 +185,16 @@ impl Parser {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            phase: Phase::Version,
+            phase: Phase::Greeting(Greeting::new()),
+            request: Vec::new(),
+        }
+    }
+
+    /// Start parsing a CONNECT after separately negotiating a supported method.
+    #[must_use]
+    pub const fn after_greeting() -> Self {
+        Self {
+            phase: Phase::Request,
             request: Vec::new(),
         }
     }
@@ -123,13 +203,21 @@ impl Parser {
     /// same read's unconsumed bytes back in. After CONNECT, forward that suffix
     /// as application payload once the outgoing socket connects successfully.
     pub fn feed(&mut self, input: &[u8]) -> Progress<'_> {
-        match self.phase {
+        match &mut self.phase {
+            Phase::Greeting(greeting) => {
+                let progress = greeting.feed(input);
+                match progress.event {
+                    Event::Method(Method::NoAuth) => self.phase = Phase::Request,
+                    Event::NeedMore => {}
+                    _ => self.phase = Phase::Closed,
+                }
+                progress
+            }
             Phase::Request => self.feed_request(input),
             Phase::Connected | Phase::Closed => Progress {
                 consumed: 0,
                 event: Event::Close,
             },
-            _ => self.feed_greeting(input),
         }
     }
 
@@ -151,55 +239,6 @@ impl Parser {
             Event::Reject(Reply::GeneralFailure)
         } else {
             Event::Close
-        }
-    }
-
-    fn feed_greeting(&mut self, input: &[u8]) -> Progress<'static> {
-        for (index, &byte) in input.iter().enumerate() {
-            let consumed = index.saturating_add(1);
-            let event = match self.phase {
-                Phase::Version if byte == VERSION => {
-                    self.phase = Phase::Count;
-                    continue;
-                }
-                Phase::Count if byte != 0 => {
-                    self.phase = Phase::Methods {
-                        remaining: byte,
-                        accepts_no_auth: false,
-                    };
-                    continue;
-                }
-                Phase::Methods {
-                    remaining: 1,
-                    accepts_no_auth,
-                } if accepts_no_auth || byte == 0 => {
-                    self.phase = Phase::Request;
-                    return Progress {
-                        consumed,
-                        event: Event::Method(Method::NoAuth),
-                    };
-                }
-                Phase::Count | Phase::Methods { remaining: 1, .. } => {
-                    Event::Method(Method::Unsupported)
-                }
-                Phase::Methods {
-                    remaining,
-                    accepts_no_auth,
-                } => {
-                    self.phase = Phase::Methods {
-                        remaining: remaining.saturating_sub(1),
-                        accepts_no_auth: accepts_no_auth || byte == 0,
-                    };
-                    continue;
-                }
-                _ => Event::Close,
-            };
-            self.phase = Phase::Closed;
-            return Progress { consumed, event };
-        }
-        Progress {
-            consumed: input.len(),
-            event: Event::NeedMore,
         }
     }
 

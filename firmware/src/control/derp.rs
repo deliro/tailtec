@@ -27,7 +27,7 @@ use tailtec_core::{
     netmap::{DerpIpv4, DerpNode, MapSnapshot, RegionId},
     virtual_ip::TunnelPort,
     wireguard::{
-        EchoProbe, Encapsulated, EntropySource, Error, Ingress, MAX_DATAGRAM_BYTES, Peer, Source,
+        EchoProbe, Encapsulated, EntropySource, Error, Ingress, MAX_DATAGRAM_BYTES, Source,
         echo_reply,
     },
 };
@@ -41,7 +41,7 @@ use crate::{
 };
 
 use super::{
-    RouteBuffer,
+    Peer, RouteBuffer,
     direct::{self, HardwareEntropy, Standby, StandbyMetadata, clock},
     map::LiveMap,
     tls::Provider,
@@ -59,6 +59,30 @@ const FRAME_PAYLOAD_BYTES: usize = MAX_DATAGRAM_BYTES + 32;
 const HTTP_HEADER_BYTES: usize = 2048;
 const TCP_SOCKET_BYTES: usize = 8 * 1024;
 const TLS_WRITE_BYTES: usize = 1536;
+
+enum StandbyBuffer {
+    Internal(RouteBuffer),
+    #[cfg(feature = "xiao-psram-windows")]
+    External(crate::psram_windows::StandbyLease),
+}
+
+impl StandbyBuffer {
+    fn lease() -> Option<Self> {
+        #[cfg(feature = "xiao-psram-windows")]
+        if let Some(buffer) = crate::psram_windows::StandbyLease::take() {
+            return Some(Self::External(buffer));
+        }
+        RouteBuffer::lease().map(Self::Internal)
+    }
+
+    fn bytes(&mut self) -> &mut [u8] {
+        match self {
+            Self::Internal(buffer) => buffer.bytes(),
+            #[cfg(feature = "xiao-psram-windows")]
+            Self::External(buffer) => buffer.bytes(),
+        }
+    }
+}
 
 fn is_service_payload(data: &[u8]) -> bool {
     // The smallest supported inner IPv4/TCP packet needs 40 bytes plus
@@ -141,6 +165,7 @@ pub async fn probe(
     .ok_or("DERP map")?
     .map_err(|_| "DERP peer")?;
     let peer = peer.as_mut().ok_or("DERP peer")?;
+    #[cfg(not(feature = "headless-xiao"))]
     peer.track_traffic(&traffic::COUNTERS);
     let route = RouteContext {
         stack,
@@ -300,16 +325,19 @@ async fn run_probe(
     };
 
     let mut udp_buffers = if autonomous {
-        RouteBuffer::lease()
+        StandbyBuffer::lease()
     } else {
         None
     };
-    let mut metadata = StandbyMetadata::new();
+    #[cfg(feature = "xiao-psram-windows")]
+    let mut metadata = StandbyMetadata::<{ direct::BURST_TX_SLOTS }>::new();
+    #[cfg(not(feature = "xiao-psram-windows"))]
+    let mut metadata: StandbyMetadata = StandbyMetadata::new();
     let mut udp = match (&goal, udp_buffers.as_mut()) {
         (Goal::Tcp(config, _), Some(buffers)) => {
             let mut open = pin!(Standby::open(
                 stack,
-                &mut metadata,
+                metadata.buffers(),
                 buffers.bytes(),
                 *config,
                 peer
@@ -699,6 +727,7 @@ impl RelayProbe<'_> {
                 &mut HardwareEntropy,
             )
         })?;
+        #[cfg(not(feature = "headless-xiao"))]
         if matches!(
             opened,
             Ok(Ingress::Data(_) | Ingress::HandshakeComplete | Ingress::Keepalive)
@@ -979,9 +1008,10 @@ impl RelayProbe<'_> {
         {
             return Err("DERP session changed");
         }
-        let (datagram, ip_len) = traffic::datagram(&encoded, echo.len());
-        self.send(connection, datagram).await?;
-        traffic::COUNTERS.sent(ip_len);
+        let datagram = traffic::datagram(&encoded, echo.len());
+        self.send(connection, datagram.data).await?;
+        #[cfg(not(feature = "headless-xiao"))]
+        datagram.sent();
         Ok(())
     }
 

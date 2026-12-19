@@ -13,29 +13,39 @@ use embassy_time::{Duration, Instant, with_timeout};
 use tailtec_core::{
     disco::{Channel, Message, TRANSACTION_BYTES, is_discovery},
     virtual_ip::TunnelPort,
-    wireguard::{EntropySource, Ingress, MAX_DATAGRAM_BYTES, Peer, Source},
+    wireguard::{EntropySource, Ingress, MAX_DATAGRAM_BYTES, Source},
 };
 
-use super::{HandshakeRate, HardwareEntropy, standby_proof::Proof, stun, tunnel, valid_endpoint};
+use super::{
+    HandshakeRate, HardwareEntropy, Peer, standby_proof::Proof, stun, tunnel, valid_endpoint,
+};
 
 // The station may dispatch six packets before the tunnel runs. Reserve
 // additional entries for small datagrams such as TCP ACKs and for ring padding.
 const UDP_RX_SLOTS: usize = 8;
 const UDP_TX_SLOTS: usize = 2;
 const UDP_TX_BYTES: usize = UDP_TX_SLOTS.saturating_mul(MAX_DATAGRAM_BYTES);
+// Match the socket used on a native direct start: six packets may arrive
+// between polls, with room in the receive ring for queued control and padding.
+pub const BURST_TX_SLOTS: usize = 6;
+pub const BURST_BUFFER_BYTES: usize = (UDP_RX_SLOTS + BURST_TX_SLOTS) * MAX_DATAGRAM_BYTES;
 const UDP_SEND_WAIT: Duration = Duration::from_millis(25);
 
-pub struct StandbyMetadata {
+pub struct StandbyMetadata<const TX_SLOTS: usize = UDP_TX_SLOTS> {
     rx_meta: [PacketMetadata; UDP_RX_SLOTS],
-    tx_meta: [PacketMetadata; UDP_TX_SLOTS],
+    tx_meta: [PacketMetadata; TX_SLOTS],
 }
 
-impl StandbyMetadata {
+impl<const TX_SLOTS: usize> StandbyMetadata<TX_SLOTS> {
     pub const fn new() -> Self {
         Self {
             rx_meta: [PacketMetadata::EMPTY; UDP_RX_SLOTS],
-            tx_meta: [PacketMetadata::EMPTY; UDP_TX_SLOTS],
+            tx_meta: [PacketMetadata::EMPTY; TX_SLOTS],
         }
+    }
+
+    pub const fn buffers(&mut self) -> (&mut [PacketMetadata], &mut [PacketMetadata]) {
+        (&mut self.rx_meta, &mut self.tx_meta)
     }
 }
 
@@ -56,13 +66,19 @@ struct ReceiveState {
 impl<'a> Standby<'a> {
     pub async fn open(
         stack: Stack<'a>,
-        metadata: &'a mut StandbyMetadata,
+        metadata: (&'a mut [PacketMetadata], &'a mut [PacketMetadata]),
         buffers: &'a mut [u8],
         config: tunnel::Config<'_>,
         peer: &Peer,
     ) -> Option<Self> {
-        let StandbyMetadata { rx_meta, tx_meta } = metadata;
-        let (tx, rx) = buffers.split_at_mut_checked(UDP_TX_BYTES)?;
+        let (rx_meta, tx_meta) = metadata;
+        let tx_slots = if tx_meta.len() >= BURST_TX_SLOTS && buffers.len() >= BURST_BUFFER_BYTES {
+            BURST_TX_SLOTS
+        } else {
+            UDP_TX_SLOTS
+        };
+        let tx_meta = tx_meta.get_mut(..tx_slots)?;
+        let (tx, rx) = buffers.split_at_mut_checked(tx_slots.saturating_mul(MAX_DATAGRAM_BYTES))?;
         // Preserve the two full datagrams previously guaranteed on each side.
         if rx.len() < UDP_TX_BYTES {
             return None;
@@ -251,6 +267,9 @@ impl<'a> Standby<'a> {
             return false;
         };
         let endpoint = IpEndpoint::new(IpAddress::Ipv4(*target.ip()), target.port());
+        #[cfg(target_arch = "xtensa")]
+        #[cfg(feature = "xiao-forward-profile")]
+        let mut attempt = crate::forward_profile::UdpAttempt::default();
         with_timeout(
             UDP_SEND_WAIT,
             poll_fn(|cx| {
@@ -259,9 +278,11 @@ impl<'a> Standby<'a> {
                 {
                     return Poll::Ready(false);
                 }
-                self.socket
-                    .poll_send_to(packet, endpoint, cx)
-                    .map(|result| result.is_ok())
+                let result = self.socket.poll_send_to(packet, endpoint, cx);
+                #[cfg(target_arch = "xtensa")]
+                #[cfg(feature = "xiao-forward-profile")]
+                attempt.observe(&result);
+                result.map(|result| result.is_ok())
             }),
         )
         .await

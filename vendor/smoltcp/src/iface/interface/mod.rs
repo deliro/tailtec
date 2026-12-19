@@ -39,6 +39,8 @@ use super::fragmentation::{Fragmenter, FragmentsBuffer};
 
 #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
 use super::neighbor::{Answer as NeighborAnswer, Cache as NeighborCache};
+#[cfg(feature = "tailtec-egress-candidates")]
+use super::socket_set::EgressCandidates;
 use super::socket_set::SocketSet;
 use crate::config::{
     IFACE_MAX_ADDR_COUNT, IFACE_MAX_PREFIX_COUNT, IFACE_MAX_SIXLOWPAN_ADDRESS_CONTEXT_COUNT,
@@ -507,8 +509,16 @@ impl Interface {
         }
 
         // Process egress.
+        #[cfg(feature = "tailtec-egress-candidates")]
+        let mut candidates = sockets.egress_candidates();
         loop {
-            match self.poll_egress(timestamp, device, sockets) {
+            match self.poll_egress_inner(
+                timestamp,
+                device,
+                sockets,
+                #[cfg(feature = "tailtec-egress-candidates")]
+                &mut candidates,
+            ) {
                 PollResult::None => break,
                 PollResult::SocketStateChanged => res = PollResult::SocketStateChanged,
             }
@@ -528,6 +538,22 @@ impl Interface {
         timestamp: Instant,
         device: &mut (impl Device + ?Sized),
         sockets: &mut SocketSet<'_>,
+    ) -> PollResult {
+        self.poll_egress_inner(
+            timestamp,
+            device,
+            sockets,
+            #[cfg(feature = "tailtec-egress-candidates")]
+            &mut EgressCandidates::All,
+        )
+    }
+
+    fn poll_egress_inner(
+        &mut self,
+        timestamp: Instant,
+        device: &mut (impl Device + ?Sized),
+        sockets: &mut SocketSet<'_>,
+        #[cfg(feature = "tailtec-egress-candidates")] candidates: &mut EgressCandidates,
     ) -> PollResult {
         self.inner.now = timestamp;
 
@@ -557,7 +583,12 @@ impl Interface {
             // Give the other class first use of the next available TX slot
             // after the current first class sends. Always attempt both.
             let splice_sent_first = !port.sockets_first && self.splice_egress(device, port);
-            let sockets_result = self.socket_egress(device, sockets);
+            let sockets_result = self.socket_egress(
+                device,
+                sockets,
+                #[cfg(feature = "tailtec-egress-candidates")]
+                candidates,
+            );
             let splice_sent = if port.sockets_first {
                 port.sockets_first = sockets_result == PollResult::None;
                 self.splice_egress(device, port)
@@ -572,7 +603,12 @@ impl Interface {
                 sockets_result
             };
         }
-        self.socket_egress(device, sockets)
+        self.socket_egress(
+                device,
+                sockets,
+                #[cfg(feature = "tailtec-egress-candidates")]
+                candidates,
+            )
     }
 
     #[cfg(all(feature = "socket-tcp", feature = "proto-ipv4"))]
@@ -775,6 +811,7 @@ impl Interface {
         &mut self,
         device: &mut (impl Device + ?Sized),
         sockets: &mut SocketSet<'_>,
+        #[cfg(feature = "tailtec-egress-candidates")] candidates: &mut EgressCandidates,
     ) -> PollResult {
         let _caps = device.capabilities();
 
@@ -784,7 +821,11 @@ impl Interface {
         }
 
         let mut result = PollResult::None;
-        for item in sockets.items_mut() {
+        #[cfg(not(feature = "tailtec-egress-candidates"))]
+        let items = sockets.items_mut();
+        #[cfg(feature = "tailtec-egress-candidates")]
+        let items = sockets.egress_items_mut(candidates);
+        for item in items {
             if !item
                 .meta
                 .egress_permitted(self.inner.now, |ip_addr| self.inner.has_neighbor(&ip_addr))

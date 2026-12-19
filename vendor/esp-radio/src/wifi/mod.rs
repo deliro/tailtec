@@ -113,6 +113,8 @@ pub(crate) mod state;
 #[cfg(not(esp32))]
 mod ftm_calibration;
 mod internal;
+mod station_association;
+pub use station_association::StationAssociationError;
 
 const MTU: usize = esp_config_int!(usize, "ESP_RADIO_CONFIG_WIFI_MTU");
 
@@ -1003,6 +1005,8 @@ static TX_QUEUE_SIZE: AtomicUsize = AtomicUsize::new(0);
 struct PacketQueue {
     queue: VecDeque<PacketBuffer>,
     admission_limit: Option<usize>,
+    #[cfg(feature = "tailtec-wifi-rx-stats")]
+    stats: StationRxStats,
 
     // NoopRawMutex is safe here because we only access the waker in the queue's critical section.
     waker: GenericAtomicWaker<NoopRawMutex>,
@@ -1013,6 +1017,8 @@ impl PacketQueue {
         Self {
             queue: VecDeque::new(),
             admission_limit: None,
+            #[cfg(feature = "tailtec-wifi-rx-stats")]
+            stats: StationRxStats::new(),
             waker: GenericAtomicWaker::new(NoopRawMutex::new()),
         }
     }
@@ -1061,6 +1067,49 @@ static DATA_QUEUE_RX_AP: NonReentrantMutex<PacketQueue> =
 
 static DATA_QUEUE_RX_STA: NonReentrantMutex<PacketQueue> =
     NonReentrantMutex::new(PacketQueue::new());
+
+/// Station receive diagnostics accumulated since the last snapshot.
+#[cfg(feature = "tailtec-wifi-rx-stats")]
+pub struct StationRxStats {
+    /// Bit mask of cores that ran the native receive callback.
+    pub callback_cores: u32,
+    /// Bit mask of cores that handled Wi-Fi interrupts since initialization.
+    pub irq_cores: u32,
+    /// Highest packet count seen in the station queue.
+    pub peak: usize,
+    /// Allocated station queue capacity in packets.
+    pub capacity: usize,
+    /// Frames refused by the station queue.
+    pub drops: u32,
+}
+
+#[cfg(feature = "tailtec-wifi-rx-stats")]
+impl StationRxStats {
+    const fn new() -> Self {
+        Self {
+            callback_cores: 0,
+            irq_cores: 0,
+            peak: 0,
+            capacity: 0,
+            drops: 0,
+        }
+    }
+}
+
+/// Snapshot receive diagnostics and begin a new interval.
+#[cfg(feature = "tailtec-wifi-rx-stats")]
+pub fn take_station_rx_stats() -> StationRxStats {
+    DATA_QUEUE_RX_STA.with(|queue| {
+        let stats = core::mem::replace(&mut queue.stats, StationRxStats::new());
+        queue.stats.peak = queue.len();
+        StationRxStats {
+            capacity: queue.queue.capacity(),
+            #[cfg(esp32s3)]
+            irq_cores: os_adapter::os_adapter_chip_specific::irq_cores(),
+            ..stats
+        }
+    })
+}
 
 /// A temporary limit on admission to the station receive queue.
 /// Dropping the guard restores the configured queue capacity.
@@ -1137,6 +1186,7 @@ impl WifiError {
             // perfectly normal operation.
             ESP_ERR_WIFI_NOT_INIT
             | ESP_ERR_WIFI_NOT_STARTED
+            | ESP_ERR_WIFI_MODE
             | ESP_ERR_WIFI_STATE
             | ESP_ERR_WIFI_CONN
             | ESP_ERR_WIFI_STOP_STATE
@@ -1168,6 +1218,17 @@ pub enum ConnectionError {
 
     /// A Wi-Fi error occurred.
     WifiError(WifiError),
+}
+
+/// Stage at which a station-only radio restart failed.
+#[derive(Debug)]
+pub enum StationRestartError {
+    /// The driver did not confirm stopping.
+    Stop(WifiError),
+    /// Applying the configuration for station mode failed.
+    Configure(WifiError),
+    /// The driver did not confirm starting the station.
+    Start(WifiError),
 }
 
 impl From<WifiError> for ConnectionError {
@@ -1279,7 +1340,16 @@ unsafe extern "C" fn recv_cb_sta(
     // which will try to lock an internal mutex. If the mutex is already taken,
     // the function will try to trigger a context switch, which will fail if we
     // are in an interrupt-free context.
-    match DATA_QUEUE_RX_STA.with(|queue| queue.push_back(packet)) {
+    match DATA_QUEUE_RX_STA.with(|queue| {
+        let result = queue.push_back(packet);
+        #[cfg(feature = "tailtec-wifi-rx-stats")]
+        {
+            queue.stats.callback_cores |= 1 << (Cpu::current() as u32);
+            queue.stats.peak = queue.stats.peak.max(queue.len());
+            queue.stats.drops = queue.stats.drops.wrapping_add(u32::from(result.is_err()));
+        }
+        result
+    }) {
         Ok(()) => include::ESP_OK as esp_err_t,
         _ => {
             debug!("RX QUEUE FULL");
@@ -1530,9 +1600,7 @@ impl InterfaceType {
 
     fn link_state(&self) -> LinkState {
         let is_up = match self {
-            InterfaceType::Station => {
-                matches!(station_state(), WifiStationState::Connected)
-            }
+            InterfaceType::Station => station_link_up(),
             InterfaceType::AccessPoint => {
                 matches!(access_point_state(), WifiAccessPointState::Started)
             }
@@ -1544,6 +1612,37 @@ impl InterfaceType {
             LinkState::Down
         }
     }
+}
+
+fn with_station_ap<R>(read: impl FnOnce(&include::wifi_ap_record_t) -> R) -> Result<R, WifiError> {
+    let mut record = MaybeUninit::uninit();
+    esp_wifi_result!(unsafe { esp_wifi_sta_get_ap_info(record.as_mut_ptr()) })?;
+    Ok(read(unsafe { &*record.as_ptr() }))
+}
+
+fn station_link_up() -> bool {
+    use WifiStationState as S;
+    if station_state() == S::CheckingLink
+        && transition_station_state(S::CheckingLink, S::ReconcilingLink)
+    {
+        // The driver posts events from inside its own task. Reconcile here,
+        // outside that callback, so an old disconnect cannot drop a fresh link.
+        let next = match with_station_ap(|_| ()) {
+            Ok(()) => S::VerifiedAssociation,
+            Err(WifiError::NotConnected) => S::ReadyToAssociate,
+            Err(_) => S::CancellingAssociation,
+        };
+        // A disconnect during the read moves us back to CheckingLink. Keep
+        // the verified link visible until another read confirms that it fell.
+        if !transition_station_state(S::ReconcilingLink, next) && station_state() == S::CheckingLink
+        {
+            STA_LINK_STATE_WAKER.wake();
+        }
+    }
+    matches!(
+        station_state(),
+        S::Connected | S::VerifiedAssociation | S::CheckingLink | S::ReconcilingLink
+    )
 }
 
 static SINGLETONS: AtomicU8 = AtomicU8::new(0);
@@ -2065,10 +2164,17 @@ pub(crate) fn esp_wifi_send_data(interface: wifi_interface_t, data: &mut [u8]) {
     state::locked(|| {
         // even checking for !Uninitialized would be enough to not crash
         if (interface == wifi_interface_t_WIFI_IF_STA
-            && !matches!(station_state(), WifiStationState::Connected))
+            && !matches!(
+                station_state(),
+                WifiStationState::Connected
+                    | WifiStationState::VerifiedAssociation
+                    | WifiStationState::CheckingLink
+                    | WifiStationState::ReconcilingLink
+            ))
             || (interface == wifi_interface_t_WIFI_IF_AP
                 && !matches!(access_point_state(), WifiAccessPointState::Started))
         {
+            decrement_inflight_counter();
             return;
         }
 
@@ -2453,6 +2559,18 @@ impl CountryInfo {
     }
 }
 
+/// Native Wi-Fi task affinity for ESP32-S3.
+#[cfg(all(esp32s3, feature = "tailtec-wifi-cpu1"))]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum WifiTaskCpu {
+    /// Use the core that initializes the driver.
+    #[default]
+    InitializingCore,
+    /// Use the second core, whose scheduler must already be running.
+    SecondCore,
+}
+
 /// Wi-Fi configuration.
 #[derive(Clone, BuilderLite, Debug, Hash, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -2564,6 +2682,10 @@ pub struct ControllerConfig {
     #[builder_lite(unstable)]
     espnow_max_encrypt_num: u8,
 
+    /// Native Wi-Fi task affinity. The selected CPU must be running the scheduler.
+    #[cfg(all(esp32s3, feature = "tailtec-wifi-cpu1"))]
+    wifi_task_cpu: WifiTaskCpu,
+
     /// Initial Wi-Fi configuration.
     #[builder_lite(reference)]
     initial_config: Config,
@@ -2586,6 +2708,8 @@ impl Default for ControllerConfig {
             amsdu_tx_enable: false,
 
             rx_ba_win: 6,
+            #[cfg(all(esp32s3, feature = "tailtec-wifi-cpu1"))]
+            wifi_task_cpu: WifiTaskCpu::default(),
 
             sta_disconnected_pm: crate::sys::include::CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE
                 == 1,
@@ -2719,6 +2843,13 @@ impl<'d> WifiController<'d> {
         let radio_guard = RadioRefGuard::new();
 
         let first = WIFI_REFCOUNT.try_increment(|| -> Result<(), WifiError> {
+            #[cfg(all(esp32s3, feature = "tailtec-wifi-cpu1"))]
+            let wifi_task_cpu = match config.wifi_task_cpu {
+                WifiTaskCpu::InitializingCore => Cpu::current(),
+                WifiTaskCpu::SecondCore => Cpu::AppCpu,
+            };
+            #[cfg(not(all(esp32s3, feature = "tailtec-wifi-cpu1")))]
+            let wifi_task_cpu = Cpu::current();
             unsafe {
                 internal::G_CONFIG = wifi_init_config_t {
                     osi_funcs: (&raw const internal::__ESP_RADIO_G_WIFI_OSI_FUNCS).cast_mut(),
@@ -2741,7 +2872,7 @@ impl<'d> WifiController<'d> {
                     nvs_enable: 0,
                     nano_enable: 0,
                     rx_ba_win: config.rx_ba_win as _,
-                    wifi_task_core_id: Cpu::current() as _,
+                    wifi_task_core_id: wifi_task_cpu as _,
                     beacon_max_len: crate::sys::include::WIFI_SOFTAP_BEACON_MAX_LEN as i32,
                     mgmt_sbuf_num: crate::sys::include::WIFI_MGMT_SBUF_NUM as i32,
                     feature_caps: internal::__ESP_RADIO_G_WIFI_FEATURE_CAPS,
@@ -2999,12 +3130,7 @@ impl WifiController<'_> {
     /// running. For example, when configured for access point only.
     pub fn ap_info(&self) -> Result<AccessPointInfo, WifiError> {
         if self.mode()?.is_station() {
-            let mut record: MaybeUninit<include::wifi_ap_record_t> = MaybeUninit::uninit();
-            esp_wifi_result!(unsafe { esp_wifi_sta_get_ap_info(record.as_mut_ptr()) })?;
-
-            let record = unsafe { MaybeUninit::assume_init(record) };
-            let ap_info = convert_ap_info(&record);
-            Ok(ap_info)
+            with_station_ap(convert_ap_info)
         } else {
             Err(WifiError::Unsupported)
         }
@@ -3054,8 +3180,8 @@ impl WifiController<'_> {
         }
         impl Drop for ResetModeOnDrop {
             fn drop(&mut self) {
+                let _ = WifiController::stop_impl();
                 unsafe { esp_wifi_set_mode(wifi_mode_t_WIFI_MODE_NULL) };
-                unwrap!(WifiController::stop_impl());
             }
         }
 
@@ -3074,7 +3200,12 @@ impl WifiController<'_> {
             Config::EapStation(_) => wifi_mode_t_WIFI_MODE_STA,
         };
 
-        if previous_mode != mode {
+        let start = previous_mode != mode
+            || matches!(
+                station_state(),
+                WifiStationState::Stopping | WifiStationState::Stopped
+            ) && !matches!(access_point_state(), WifiAccessPointState::Started);
+        if start {
             Self::stop_impl()?;
         }
 
@@ -3102,7 +3233,7 @@ impl WifiController<'_> {
             }
         }
 
-        if previous_mode != mode {
+        if start {
             set_access_point_state(WifiAccessPointState::Starting);
             set_station_state(WifiStationState::Starting);
 
@@ -3239,7 +3370,183 @@ ignored."
         set_access_point_state(WifiAccessPointState::Stopping);
         set_station_state(WifiStationState::Stopping);
 
-        esp_wifi_result!(unsafe { esp_wifi_stop() })
+        let result = unsafe { esp_wifi_stop() };
+        if matches!(
+            result as u32,
+            include::ESP_OK | include::ESP_ERR_WIFI_NOT_STARTED
+        ) {
+            set_access_point_state(WifiAccessPointState::Stopped);
+            set_station_state(WifiStationState::Stopped);
+            STA_LINK_STATE_WAKER.wake();
+            AP_LINK_STATE_WAKER.wake();
+            Ok(())
+        } else {
+            // A stop event alone cannot confirm a successful synchronous call.
+            set_station_state(WifiStationState::Stopping);
+            Err(WifiError::from_error_code(result))
+        }
+    }
+
+    /// Stop the radio and start a fresh station with its initial configuration.
+    ///
+    /// After an error, repeat this operation before starting another association.
+    pub fn restart_station(&mut self) -> Result<(), StationRestartError> {
+        Self::stop_impl().map_err(StationRestartError::Stop)?;
+        Self::discard_station_rx();
+        // Stopping the radio discards frames that may never get a TX callback.
+        WIFI_TX_INFLIGHT.store(0, Ordering::SeqCst);
+        TRANSMIT_WAKER.wake();
+        let config = sta::StationConfig::default();
+        let mut configure = || {
+            esp_wifi_result!(unsafe { esp_wifi_set_mode(wifi_mode_t_WIFI_MODE_STA) })?;
+            self.apply_sta_config(&config)?;
+            Self::apply_protocols(wifi_interface_t_WIFI_IF_STA, &config.protocols)
+        };
+        configure().map_err(StationRestartError::Configure)?;
+        set_station_state(WifiStationState::Starting);
+        let result = unsafe { esp_wifi_start() };
+        if result != 0 || station_state() != WifiStationState::Started {
+            set_station_state(WifiStationState::Starting);
+            let error = if result == 0 {
+                WifiError::Other
+            } else {
+                WifiError::from_error_code(result)
+            };
+            return Err(StationRestartError::Start(error));
+        }
+        Ok(())
+    }
+
+    /// Cancel or disconnect a station-only association before changing its profile.
+    ///
+    /// The caller bounds this wait. If it is cancelled, the next call repeats
+    /// the request and association remains unavailable until cancellation is confirmed.
+    pub async fn cancel_station_association(&mut self) -> Result<(), WifiError> {
+        use WifiStationState as S;
+        match station_state() {
+            S::Started | S::ReadyToAssociate => return Ok(()),
+            S::AssociationInterrupted | S::CancellationReported
+                if matches!(with_station_ap(|_| ()), Err(WifiError::NotConnected)) =>
+            {
+                set_station_state(S::ReadyToAssociate);
+                return Ok(());
+            }
+            S::VerifyingAssociation
+            | S::AssociationInterrupted
+            | S::VerifiedAssociation
+            | S::CheckingLink
+            | S::ReconcilingLink
+            | S::CancellingAssociation
+            | S::CancellationReported => (),
+            _ => return Err(WifiError::Other),
+        }
+
+        let mut subscriber = EVENT_CHANNEL.subscriber().map_err(|_| WifiError::Other)?;
+        set_station_state(S::CancellingAssociation);
+        STA_LINK_STATE_WAKER.wake();
+        let result = unsafe { esp_wifi_disconnect_internal() };
+        if result as u32 != include::ESP_ERR_WIFI_NOT_CONNECT {
+            esp_wifi_result!(result)?;
+        }
+        while !((result as u32 == include::ESP_ERR_WIFI_NOT_CONNECT
+            || station_state() == S::CancellationReported)
+            && matches!(with_station_ap(|_| ()), Err(WifiError::NotConnected)))
+        {
+            subscriber.next_message_pure().await;
+        }
+        set_station_state(S::ReadyToAssociate);
+        Ok(())
+    }
+
+    /// Apply a station profile and associate only from the ready station state.
+    ///
+    /// The station link stays down until the event's AP is also the driver's
+    /// current AP and matches the requested profile. If the future is cancelled,
+    /// call [Self::cancel_station_association] before trying another profile.
+    pub async fn associate_station(
+        &mut self,
+        config: &sta::StationConfig,
+    ) -> Result<(), StationAssociationError> {
+        use StationAssociationError::{Attempt, Prepare, Profile};
+        use WifiStationState as S;
+        if !matches!(station_state(), S::Started | S::ReadyToAssociate) {
+            return Err(Prepare(WifiError::Other));
+        }
+        self.apply_sta_config(config).map_err(|error| match error {
+            WifiError::InvalidArguments | WifiError::InvalidSsid | WifiError::InvalidPassword => {
+                Profile(error)
+            }
+            _ => Prepare(error),
+        })?;
+        Self::apply_protocols(wifi_interface_t_WIFI_IF_STA, &config.protocols).map_err(Prepare)?;
+        Self::discard_station_rx();
+
+        let mut subscriber = EVENT_CHANNEL
+            .subscriber()
+            .map_err(|_| Prepare(WifiError::Other))?;
+        set_station_state(S::VerifyingAssociation);
+        esp_wifi_result!(unsafe { esp_wifi_connect_internal() })
+            .map_err(|error| {
+                let rejected = StationAssociationError::rejected_connect(error);
+                set_station_state(match rejected {
+                    Profile(_) => S::ReadyToAssociate,
+                    _ => S::RequiresRestart,
+                });
+                rejected
+            })?;
+        loop {
+            match subscriber.next_message_pure().await {
+                EventInfo::StationConnected { ssid, bssid, .. } if ssid == config.ssid => {
+                    // Clear an older disconnect indication before verifying the
+                    // AP. A new disconnect invalidates the transition below.
+                    let _ = transition_station_state(
+                        S::AssociationInterrupted,
+                        S::VerifyingAssociation,
+                    );
+                    let matches_profile = with_station_ap(|ap| {
+                        let ssid_end = ap
+                            .ssid
+                            .iter()
+                            .position(|byte| *byte == 0)
+                            .unwrap_or(ap.ssid.len());
+                        ap.ssid[..ssid_end] == *ssid.as_bytes() && ap.bssid == bssid
+                    })
+                    .unwrap_or(false);
+                    if matches_profile
+                        && transition_station_state(S::VerifyingAssociation, S::VerifiedAssociation)
+                    {
+                        STA_LINK_STATE_WAKER.wake();
+                        return Ok(());
+                    }
+                }
+                EventInfo::StationDisconnected {
+                    ssid,
+                    bssid,
+                    reason,
+                    rssi,
+                } if (ssid.is_empty() || ssid == config.ssid)
+                    && station_state() == S::AssociationInterrupted
+                    && matches!(with_station_ap(|_| ()), Err(WifiError::NotConnected)) =>
+                {
+                    set_station_state(S::ReadyToAssociate);
+                    return Err(Attempt(ConnectionError::Failed(sta::DisconnectedInfo {
+                        ssid,
+                        bssid,
+                        reason: DisconnectReason::from_raw(reason),
+                        rssi,
+                    })));
+                }
+                _ => (),
+            }
+        }
+    }
+
+    fn discard_station_rx() {
+        // PacketBuffer calls into the driver on drop, outside the queue lock.
+        let pending = DATA_QUEUE_RX_STA.with(|queue| queue.len());
+        for _ in 0..pending {
+            drop(DATA_QUEUE_RX_STA.with(|queue| queue.pop_front()));
+        }
     }
 
     fn connect_impl(&mut self) -> Result<(), WifiError> {
@@ -3273,10 +3580,7 @@ ignored."
     /// ```
     #[instability::unstable]
     pub fn is_connected(&self) -> bool {
-        matches!(
-            crate::wifi::station_state(),
-            crate::wifi::WifiStationState::Connected
-        )
+        station_link_up()
     }
 
     fn mode(&self) -> Result<WifiMode, WifiError> {

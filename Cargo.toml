@@ -1,13 +1,14 @@
 [workspace]
 members = ["core", "firmware"]
 default-members = ["core"]
-exclude = ["vendor/smoltcp", "vendor/embassy-net", "vendor/esp-bootloader-direct-boot"]
+exclude = ["vendor/smoltcp", "vendor/embassy-net", "vendor/esp-bootloader-direct-boot", "vendor/wireguard-sans-io"]
 resolver = "3"
 
 [patch.crates-io]
 smoltcp = { path = "vendor/smoltcp" }
 embassy-net = { path = "vendor/embassy-net" }
 esp-radio = { path = "vendor/esp-radio" }
+wireguard-sans-io = { path = "vendor/wireguard-sans-io" }
 
 [workspace.lints.rust]
 warnings = "deny"
@@ -45,3 +46,17 @@ undocumented_unsafe_blocks = "deny"
 opt-level = "s"
 lto = "fat"
 codegen-units = 1
+[profile.xiao-proxy]
+inherits = "release"
+
+[profile.xiao-proxy.package.wireguard-sans-io]
+opt-level = 3
+
+[profile.xiao-proxy-net]
+inherits = "xiao-proxy"
+
+[profile.xiao-proxy-net.package.smoltcp]
+opt-level = 2
+
+[profile.xiao-proxy-net.package.embassy-net]
+opt-level = 2

@@ -1196,6 +1196,7 @@ dependencies = [
  "esp-metadata-generated",
  "esp-sync",
  "log",
+ "portable-atomic",
 ]
 
 [[package]]
@@ -2623,6 +2624,7 @@ dependencies = [
  "subtle",
  "wireguard-sans-io",
  "x25519-dalek",
+ "xtensa-lx",
  "zeroize",
 ]
 
@@ -2662,6 +2664,7 @@ dependencies = [
  "static_cell",
  "tailtec-core",
  "x25519-dalek",
+ "xtensa-lx",
  "zeroize",
 ]
 
@@ -2977,8 +2980,6 @@ dependencies = [
 [[package]]
 name = "wireguard-sans-io"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4fc121e899ba74996f51ee00b16c12968d7570c83c64642e61bf7843cd21771"
 
 [[package]]
 name = "x25519-dalek"

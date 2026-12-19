@@ -121,17 +121,30 @@ pub async fn probe(
         });
         // DNS and the SOCKS TCP listeners share this stack.
         let mut resources = StackResources::<{ 1 + SOCKS_CAPACITY as usize }>::new();
-        let (overlay, mut runner) = embassy_net::new(
-            device,
-            Config::ipv4_static(StaticConfigV4 {
-                address: Ipv4Cidr::new(local, 32),
-                // The stack emits raw IP and the tunnel independently permits only this peer.
-                gateway: Some(peer),
-                dns_servers: heapless::Vec::new(),
-            }),
-            &mut resources,
-            crate::wifi::random_seed(),
-        );
+        let overlay_config = Config::ipv4_static(StaticConfigV4 {
+            address: Ipv4Cidr::new(local, 32),
+            // The stack emits raw IP and the tunnel independently permits only this peer.
+            gateway: Some(peer),
+            dns_servers: heapless::Vec::new(),
+        });
+        let seed = crate::wifi::random_seed();
+        #[cfg(feature = "xiao-psram-cap32")]
+        let mut overlay_slot = crate::psram_capacity::OVERLAY.lease();
+        #[cfg(feature = "xiao-psram-cap32")]
+        let mut extended = overlay_slot.as_mut().map(|slot| {
+            crate::psram_capacity::place(
+                slot.storage(),
+                crate::psram_capacity::OverlayResources::new(),
+            )
+            .unwrap_or_else(|| crate::psram_capacity::fallback("overlay resource size"))
+        });
+        #[cfg(feature = "xiao-psram-cap32")]
+        let (overlay, mut runner) = match extended.as_mut() {
+            Some(extended) => embassy_net::new(device, overlay_config, extended.get_mut(), seed),
+            None => embassy_net::new(device, overlay_config, &mut resources, seed),
+        };
+        #[cfg(not(feature = "xiao-psram-cap32"))]
+        let (overlay, mut runner) = embassy_net::new(device, overlay_config, &mut resources, seed);
         esp_println::println!("TAILTEC BENCH OVERLAY");
         let publication = tunnel::Publication::new();
         let ready = Signal::<NoopRawMutex, ()>::new();
@@ -281,11 +294,15 @@ async fn drive_service(
     let runner_poll = RunnerPoll::new();
     poll_fn(|cx| {
         runner_poll.defer();
-        if let Poll::Ready(result) = poll_one(tunnel.as_mut(), cx) {
+        if let Poll::Ready(result) = profile_poll!(TUNNEL, {
+            #[cfg(feature = "xiao-forward-profile")]
+            let _scope = tailtec_core::wireguard::profile::tunnel_poll();
+            poll_one(tunnel.as_mut(), cx)
+        }) {
             return Poll::Ready(result.and_then(|()| completed.take().ok_or("tunnel closed")));
         }
         if completed.is_none()
-            && let Poll::Ready(result) = poll_one(service.as_mut(), cx)
+            && let Poll::Ready(result) = profile_poll!(SERVICE, poll_one(service.as_mut(), cx))
         {
             if matches!(path, tunnel::Mode::Derp)
                 && let Ok(outcome) = result
@@ -296,7 +313,7 @@ async fn drive_service(
                 return Poll::Ready(result);
             }
         }
-        let _ = runner_poll.poll(runner.as_mut(), cx.waker());
+        let _ = profile_poll!(OVERLAY, runner_poll.poll(runner.as_mut(), cx.waker()));
         Poll::Pending
     })
     .await

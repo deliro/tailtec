@@ -14,6 +14,10 @@ use crate::traffic;
 use super::{DISCOVERY_RETRY, DirectProbe, HandshakeRate, PROBE_TIMEOUT, TICK, tunnel};
 
 impl DirectProbe<'_> {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "The inline and owned buffer variants share one route poll loop."
+    )]
     pub(super) async fn serve_tcp(
         &mut self,
         socket: &UdpSocket<'_>,
@@ -26,8 +30,11 @@ impl DirectProbe<'_> {
         let mut last_tick = began;
         let mut input = [0; MAX_DATAGRAM_BYTES];
         let mut output = [0; MAX_DATAGRAM_BYTES];
+        #[cfg(not(feature = "xiao-route-scratch"))]
         let mut tx_output = [0; MAX_DATAGRAM_BYTES];
-        let mut tx_pending = None;
+        #[cfg(feature = "xiao-route-scratch")]
+        let mut tx_output = tunnel::allocate_scratch()?;
+        let mut tx_pending: Option<traffic::Datagram<usize>> = None;
         let mut rate = HandshakeRate::new();
         config.check(self.peer)?;
         self.probe_discovery(socket).await?;
@@ -52,11 +59,14 @@ impl DirectProbe<'_> {
             }
 
             let outgoing = async {
-                if let Some((wire_len, ip_len)) = tx_pending {
-                    let bytes = tx_output.get(..wire_len).ok_or("direct transmit packet")?;
+                if let Some(datagram) = tx_pending {
+                    let bytes = tx_output
+                        .get(..datagram.data)
+                        .ok_or("direct transmit packet")?;
                     self.send(socket, bytes, self.target).await?;
                     // A cancelled send remains pending in the select loop.
-                    traffic::COUNTERS.sent(ip_len);
+                    #[cfg(not(feature = "headless-xiao"))]
+                    datagram.sent();
                     Ok(None)
                 } else {
                     Ok(Some(packets.transmit().await))
@@ -74,8 +84,7 @@ impl DirectProbe<'_> {
                             config
                                 .encode(self.peer, packet, &mut tx_output)?
                                 .map(|encoded| {
-                                    let (bytes, ip_len) = traffic::datagram(&encoded, packet.len());
-                                    (bytes.len(), ip_len)
+                                    traffic::datagram(&encoded, packet.len()).map(<[u8]>::len)
                                 })
                         }
                         _ => None,

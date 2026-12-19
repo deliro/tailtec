@@ -429,6 +429,9 @@ features = [
 ]
 
 [features]
+tailtec-egress-candidates = ["smoltcp/tailtec-egress-candidates"]
+tailtec-udp-stack-audit = ["smoltcp/tailtec-udp-stack-audit"]
+tailtec-word-checksum = ["smoltcp/tailtec-word-checksum"]
 alloc = ["smoltcp/alloc"]
 auto-icmp-echo-reply = ["smoltcp/auto-icmp-echo-reply"]
 defmt = [
@@ -449,6 +452,7 @@ dns = [
     "smoltcp/socket-dns",
     "smoltcp/proto-dns",
 ]
+dns-max-result-count-4 = ["dns", "smoltcp/dns-max-result-count-4"]
 icmp = ["smoltcp/socket-icmp"]
 log = ["dep:log"]
 mdns = [

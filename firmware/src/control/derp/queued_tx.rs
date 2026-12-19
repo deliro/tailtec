@@ -18,6 +18,7 @@ pub struct Frame {
     data: [u8; FRAME_BYTES],
     len: usize,
     map_revision: u32,
+    #[cfg(not(feature = "headless-xiao"))]
     ip_len: usize,
 }
 
@@ -27,6 +28,7 @@ impl Frame {
             data: [0; FRAME_BYTES],
             len: 0,
             map_revision: 0,
+            #[cfg(not(feature = "headless-xiao"))]
             ip_len: 0,
         }
     }
@@ -53,6 +55,7 @@ impl<'a> Writer<'a> {
         let _ = self.frames.send().await;
     }
 
+    #[cfg(not(feature = "headless-xiao"))]
     pub fn note_traffic(&mut self, size: usize) {
         if let Some(frame) = self.frames.try_send() {
             frame.ip_len = size;
@@ -62,7 +65,10 @@ impl<'a> Writer<'a> {
     pub fn discard_unfinished(&mut self) {
         if let Some(frame) = self.frames.try_send() {
             frame.len = 0;
-            frame.ip_len = 0;
+            #[cfg(not(feature = "headless-xiao"))]
+            {
+                frame.ip_len = 0;
+            }
         }
     }
 }
@@ -127,10 +133,14 @@ pub async fn serve(
             with_timeout(WRITE_DEADLINE, verify)
                 .await
                 .map_err(|_| "DERP queued write timeout")??;
+            #[cfg(not(feature = "headless-xiao"))]
             crate::traffic::COUNTERS.sent(frame.ip_len);
         }
         frame.len = 0;
-        frame.ip_len = 0;
+        #[cfg(not(feature = "headless-xiao"))]
+        {
+            frame.ip_len = 0;
+        }
         frames.receive_done();
     }
 }

@@ -40,6 +40,10 @@ rand_chacha = "0.3.1"
 idna = { version = "=1.0.1" }
 
 [features]
+tailtec-egress-candidates = ["socket-tcp"]
+# Keep the dequeue call visible to Tailtec's linked Xtensa standby stack audit.
+tailtec-udp-stack-audit = []
+tailtec-word-checksum = []
 std = ["managed/std", "alloc"]
 alloc = ["managed/alloc", "defmt?/alloc"]
 verbose = []

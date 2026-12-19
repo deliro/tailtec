@@ -770,6 +770,7 @@ pub mod checksum {
     }
 
     /// Compute an RFC 1071 compliant checksum (without the final complement).
+    #[cfg(not(feature = "tailtec-word-checksum"))]
     pub fn data(mut data: &[u8]) -> u16 {
         let mut accum = 0;
 
@@ -799,6 +800,85 @@ pub mod checksum {
         }
 
         propagate_carries(accum)
+    }
+
+    #[cfg(feature = "tailtec-word-checksum")]
+    fn sum_edge(data: &[u8], start: usize) -> u32 {
+        (start..).zip(data).fold(0, |sum, (index, &byte)| {
+            sum + (u32::from(byte) << (8 * (1 - index % 2)))
+        })
+    }
+
+    #[cfg(feature = "tailtec-word-checksum")]
+    #[cfg_attr(
+        target_arch = "xtensa",
+        inline(never),
+        unsafe(link_section = ".rwtext"),
+        allow(
+            unsafe_code,
+            reason = "The XIAO linker maps .rwtext to executable RAM."
+        )
+    )]
+    fn sum_aligned_words(words: &[u32]) -> u16 {
+        let mut sum = 0;
+        for &word in words {
+            let word = u32::from_le(word);
+            sum += (word & 0xffff) + (word >> 16);
+        }
+        propagate_carries(sum)
+    }
+
+    /// Compute an RFC 1071 checksum with aligned 32-bit loads.
+    #[cfg(feature = "tailtec-word-checksum")]
+    #[allow(
+        unsafe_code,
+        reason = "The aligned view consists only of valid u32 bit patterns."
+    )]
+    #[cfg_attr(target_arch = "xtensa", inline(never))]
+    pub fn data(data: &[u8]) -> u16 {
+        let mut sum = 0;
+        // An even block preserves byte parity and bounds the accumulator.
+        for block in data.chunks(65_536) {
+            // SAFETY: u32 accepts any bit pattern and align_to checks address
+            // and length before returning the aligned shared view.
+            let (leading, words, trailing) = unsafe { block.align_to::<u32>() };
+            let mut word_sum = sum_aligned_words(words);
+            if leading.len().is_multiple_of(2) {
+                word_sum = word_sum.swap_bytes();
+            }
+            sum = propagate_carries(
+                u32::from(sum)
+                    + u32::from(word_sum)
+                    + sum_edge(leading, 0)
+                    + sum_edge(trailing, leading.len()),
+            );
+        }
+        sum
+    }
+
+    #[cfg(all(test, feature = "tailtec-word-checksum"))]
+    #[test]
+    fn word_data_matches_reference_at_all_alignments_and_tails() {
+        let data = (0_u8..=251)
+            .cycle()
+            .take(131_075)
+            .collect::<std::vec::Vec<_>>();
+        for alignment in 0..4 {
+            for length in (0..=96).chain([1279, 1280, 1500, 65_535, 65_536, 65_537, 131_071]) {
+                let input = &data[alignment..alignment + length];
+                let reference = input.chunks(2).fold(0_u16, |sum, pair| {
+                    let word = u16::from_be_bytes([pair[0], pair.get(1).copied().unwrap_or(0)]);
+                    propagate_carries(u32::from(sum) + u32::from(word))
+                });
+                assert_eq!(
+                    super::checksum::data(input),
+                    reference,
+                    "alignment={alignment} length={length}"
+                );
+            }
+        }
+        let max_words = std::vec![0xff; 131_075];
+        assert_eq!(super::checksum::data(&max_words), 0xff00);
     }
 
     /// Combine several RFC 1071 compliant checksums.

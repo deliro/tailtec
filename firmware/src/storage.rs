@@ -61,7 +61,7 @@ impl Profile {
 pub struct Profiles(Vec<Profile, MAX_PROFILES>);
 
 impl Profiles {
-    pub fn iter(&self) -> impl Iterator<Item = &Profile> {
+    pub fn iter(&self) -> impl Iterator<Item = &Profile> + Clone {
         self.0.iter()
     }
 

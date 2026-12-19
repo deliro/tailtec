@@ -424,7 +424,7 @@ impl TxToken for Transmit<'_> {
         {
             return result;
         }
-        if crate::ipv4_packet(buffer) == Some(buffer) {
+        if crate::unpadded_ipv4_packet(buffer).is_some() {
             frame.len = len;
             self.queue.commit();
             self.link.update_stats(|stats| {

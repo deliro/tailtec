@@ -1,15 +1,30 @@
 //! A `WireGuard` tunnel bound to one current control-map peer.
 
 mod echo;
+#[cfg(all(target_arch = "xtensa", feature = "xtensa-forward-profile"))]
+pub mod profile;
+
+#[cfg(all(target_arch = "xtensa", feature = "xtensa-forward-profile"))]
+type Backend<B> = profile::Profiled<B>;
+#[cfg(not(all(target_arch = "xtensa", feature = "xtensa-forward-profile")))]
+type Backend<B> = B;
+
+macro_rules! protocol_call {
+    ($phase:ident, $operation:expr) => {{
+        #[cfg(all(target_arch = "xtensa", feature = "xtensa-forward-profile"))]
+        let _scope = profile::$phase.enter();
+        $operation
+    }};
+}
 
 pub use echo::{EchoProbe, echo_reply};
-pub use wireguard_sans_io::{Encapsulated, EntropyError, EntropySource, Now, PollOutput, Ticks};
-
-use core::{
-    net::Ipv4Addr,
-    num::NonZeroU16,
-    sync::atomic::{AtomicU32, Ordering},
+pub use wireguard_sans_io::{
+    ChaChaImpl, Encapsulated, EntropyError, EntropySource, Now, PollOutput, Scalar, Ticks,
 };
+
+#[cfg(feature = "wireguard-traffic")]
+use core::sync::atomic::{AtomicU32, Ordering};
+use core::{net::Ipv4Addr, num::NonZeroU16};
 use wireguard_sans_io::{Config, PublicKey, Received, StaticSecret, Tunnel};
 
 use crate::netmap::MapSnapshot;
@@ -71,12 +86,14 @@ pub enum Ingress<'a> {
 }
 
 /// Counts complete inner IP bytes in both directions from the node's perspective.
+#[cfg(feature = "wireguard-traffic")]
 #[derive(Default)]
 pub struct Traffic {
     rx: AtomicU32,
     tx: AtomicU32,
 }
 
+#[cfg(feature = "wireguard-traffic")]
 impl Traffic {
     #[must_use]
     pub const fn new() -> Self {
@@ -109,16 +126,19 @@ impl Traffic {
     }
 }
 
-pub struct Peer {
-    tunnel: Tunnel,
+pub type Peer = PeerWithBackend<Scalar>;
+
+pub struct PeerWithBackend<B: ChaChaImpl> {
+    tunnel: Tunnel<Backend<B>>,
     local_ip: Ipv4Addr,
     remote_ip: Ipv4Addr,
     local_key: [u8; 32],
     remote_key: [u8; 32],
+    #[cfg(feature = "wireguard-traffic")]
     traffic: Option<&'static Traffic>,
 }
 
-impl Peer {
+impl<B: ChaChaImpl> PeerWithBackend<B> {
     /// Select one peer using its assigned IPv4 address in the current map.
     ///
     /// # Errors
@@ -157,8 +177,12 @@ impl Peer {
         peer_ip: Ipv4Addr,
         now: Now,
     ) -> Result<(), Error> {
-        Self::build(map, private, peer_ip, now, |mut peer| {
-            peer.traffic = self.traffic;
+        Self::build(map, private, peer_ip, now, |peer| {
+            #[cfg(feature = "wireguard-traffic")]
+            let peer = Self {
+                traffic: self.traffic,
+                ..peer
+            };
             *self = peer;
         })
     }
@@ -184,18 +208,20 @@ impl Peer {
             .key;
         let mut config = Config::new(static_key, PublicKey::from_bytes(peer_key));
         config.mtu = NonZeroU16::new(MTU);
-        let tunnel = Tunnel::new(config)?;
+        let tunnel = Tunnel::<Backend<B>>::with_backend(config)?;
         Ok(finish(Self {
             tunnel,
             local_ip,
             remote_ip: peer_ip,
             local_key,
             remote_key: peer_key,
+            #[cfg(feature = "wireguard-traffic")]
             traffic: None,
         }))
     }
 
     /// Use these counters for all authenticated inner IP packets received by this peer.
+    #[cfg(feature = "wireguard-traffic")]
     pub const fn track_traffic(&mut self, traffic: &'static Traffic) {
         self.traffic = Some(traffic);
     }
@@ -239,7 +265,7 @@ impl Peer {
         if !self.is_current(map, now) {
             return Err(Error::PeerUnavailable);
         }
-        match self.tunnel.initiate_handshake(now, out, entropy) {
+        match protocol_call!(CONTROL, self.tunnel.initiate_handshake(now, out, entropy)) {
             Ok(packet) => Ok(Some(packet)),
             Err(wireguard_sans_io::Error::HandshakeRateLimited) => Ok(None),
             Err(error) => Err(error.into()),
@@ -262,12 +288,15 @@ impl Peer {
             return Err(Error::PeerUnavailable);
         }
         if plaintext.len() > usize::from(MTU)
-            || crate::ipv4_packet(plaintext) != Some(plaintext)
+            || crate::unpadded_ipv4_packet(plaintext).is_none()
             || addresses(plaintext) != Some((self.local_ip, self.remote_ip))
         {
             return Err(Error::InvalidPacket);
         }
-        Ok(self.tunnel.encapsulate(now, plaintext, out, entropy)?)
+        Ok(protocol_call!(
+            ENCODE,
+            self.tunnel.encapsulate(now, plaintext, out, entropy)
+        )?)
     }
 
     /// Decipher a datagram and authorize authenticated data against the current map.
@@ -297,12 +326,14 @@ impl Peer {
             Source::Derp { sender } if sender == self.key() => (sender.as_slice(), false),
             Source::Derp { .. } => return Err(Error::PeerUnavailable),
         };
-        match self
-            .tunnel
-            .decapsulate(now, remote, under_load, datagram, out, entropy)?
-        {
+        match protocol_call!(
+            DECODE,
+            self.tunnel
+                .decapsulate(now, remote, under_load, datagram, out, entropy)
+        )? {
             Received::Data(plaintext) => {
                 let packet = crate::ipv4_packet(plaintext).ok_or(Error::Policy)?;
+                #[cfg(feature = "wireguard-traffic")]
                 if let Some(traffic) = self.traffic {
                     traffic.received(packet.len());
                 }
@@ -334,7 +365,10 @@ impl Peer {
         if !self.is_current(map, now) {
             return Err(Error::PeerUnavailable);
         }
-        Ok(self.tunnel.poll(now, out, entropy)?)
+        Ok(protocol_call!(
+            CONTROL,
+            self.tunnel.poll(now, out, entropy)
+        )?)
     }
 
     #[must_use]

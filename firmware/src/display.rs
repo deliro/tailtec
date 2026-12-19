@@ -15,7 +15,7 @@ use esp_hal::{
 use ssd1306::{I2CDisplayInterface, Ssd1306Async, command::AddrMode, prelude::*};
 
 use crate::{
-    DisplayState, Status, Ui,
+    DisplayState, Services, Status, Ui,
     dashboard::{History, Page, Screen},
     network_status::{self, Path},
     traffic,
@@ -59,9 +59,9 @@ enum Tailscale {
 }
 
 impl Network {
-    fn read(ui: &Ui) -> Self {
+    fn read(services: &Services) -> Self {
         let network = network_status::snapshot();
-        let tailscale = if network.wifi_ready && ui.map.is_available() {
+        let tailscale = if network.wifi_ready && services.map.is_available() {
             match network.path {
                 Some(Path::Direct) => Tailscale::Direct,
                 Some(Path::Derp) => Tailscale::Derp,
@@ -72,7 +72,7 @@ impl Network {
         };
         Self {
             wifi_ready: network.wifi_ready,
-            wifi_signal: ui.rssi.get().map(|rssi| match rssi {
+            wifi_signal: services.ui.rssi.get().map(|rssi| match rssi {
                 -67.. => WifiSignal::Strong,
                 -75.. => WifiSignal::Fair,
                 -85.. => WifiSignal::Weak,
@@ -143,18 +143,18 @@ impl MetricsSampler {
     clippy::large_futures,
     reason = "The two fixed OLED frames live in the static Embassy task."
 )]
-pub async fn run(button: Input<'_>, bus: Option<I2c<'_, Async>>, ui: &Ui) {
+pub async fn run(button: Input<'_>, bus: Option<I2c<'_, Async>>, services: &Services) {
     let ms = Instant::now().as_millis();
     let view = RefCell::new(View {
         page: None,
         history: History::new(ms, traffic::totals()),
-        network: Network::read(ui),
+        network: Network::read(services),
         changed_at: ms,
     });
     let visibility = Visibility::new();
     join(
-        poll_controls(button, ui, &view, &visibility),
-        run_oled(bus, ui, &view, &visibility),
+        poll_controls(button, services, &view, &visibility),
+        run_oled(bus, &services.ui, &view, &visibility),
     )
     .await;
 }
@@ -166,7 +166,13 @@ struct View {
     changed_at: u64,
 }
 
-async fn poll_controls(button: Input<'_>, ui: &Ui, view: &RefCell<View>, visibility: &Visibility) {
+async fn poll_controls(
+    button: Input<'_>,
+    services: &Services,
+    view: &RefCell<View>,
+    visibility: &Visibility,
+) {
+    let ui = &services.ui;
     let mut screen = Screen::new(Instant::now().as_millis(), button.is_low());
     let mut setup_active = false;
     let mut alive_at = Instant::now().saturating_add(Duration::from_secs(5));
@@ -176,7 +182,7 @@ async fn poll_controls(button: Input<'_>, ui: &Ui, view: &RefCell<View>, visibil
         {
             let mut view = view.borrow_mut();
             if view.history.due(ms) {
-                let next = Network::read(ui);
+                let next = Network::read(services);
                 if view.history.sample(ms, traffic::totals()) || next != view.network {
                     view.changed_at = ms;
                 }

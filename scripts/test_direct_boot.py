@@ -63,6 +63,8 @@ class Stub:
 
     @staticmethod
     def write(stub, args):
+        if args.erase_all:
+            stub.flash[:] = b"\xff" * boot.FLASH_SIZE
         for offset, image in args.addr_filename:
             data = image.read()
             assert offset % boot.SECTOR_SIZE == len(data) % boot.SECTOR_SIZE == 0
@@ -196,6 +198,60 @@ class DirectBootTest(unittest.TestCase):
                 boot.provision(args)
         writer.assert_not_called()
         rom.__enter__.return_value.run_stub.assert_not_called()
+
+    def test_erasing_install_checks_preflight_and_replaces_unknown_layout(self):
+        valid_image = raw_image()
+        original = b"\x00" * boot.FLASH_SIZE
+        stub = Stub(original)
+        stub.flash_id = Mock(return_value=0x160000)
+        stub.flash_set_parameters = Mock()
+        rom = MagicMock()
+        rom.__enter__.return_value.IS_STUB = False
+        rom.__enter__.return_value.run_stub.return_value = stub
+        writer = Mock(side_effect=Stub.write)
+        detect_chip = Mock(return_value=rom)
+        modules = {
+            "esptool": SimpleNamespace(
+                __version__=boot.ESPTOOL_VERSION, detect_chip=detect_chip, FatalError=RuntimeError,
+            ),
+            "esptool.cmds": SimpleNamespace(write_flash=writer),
+            "espefuse": SimpleNamespace(get_efuses=Mock()),
+        }
+        with contextlib.redirect_stdout(io.StringIO()), tempfile.TemporaryDirectory() as work, \
+                patch.dict(sys.modules, modules), patch.object(boot, "check_board") as check_board:
+            image = Path(work) / "image.bin"
+            args = SimpleNamespace(
+                action="install-erasing", port="test", before="no_reset", baud=115200, image=image,
+            )
+            image.write_bytes(b"invalid")
+            with self.assertRaisesRegex(ValueError, "ROM image has an invalid size"):
+                boot.provision(args)
+            detect_chip.assert_not_called()
+
+            image.write_bytes(valid_image)
+            check_board.side_effect = ValueError("eFuse DIS_DIRECT_BOOT prevents provisioning")
+            with self.assertRaisesRegex(ValueError, "eFuse DIS_DIRECT_BOOT"):
+                boot.provision(args)
+            rom.__enter__.return_value.run_stub.assert_not_called()
+
+            check_board.side_effect = None
+            check_board.return_value = "01:02:03:04:05:06"
+            with self.assertRaisesRegex(ValueError, "expected exactly 8 MiB"):
+                boot.provision(args)
+            writer.assert_not_called()
+            self.assertEqual(stub.flash, original)
+
+            stub.flash_id.return_value = 0x170000
+            boot.provision(args)
+
+        writer.assert_called_once()
+        self.assertTrue(writer.call_args.args[1].erase_all)
+        self.assertEqual(stub.writes, [0, boot.LEGACY_GAP_END, boot.MARKER_OFFSET])
+        self.assertEqual(boot.classify(stub.flash), "direct")
+        expected = bytearray(b"\xff" * boot.FLASH_SIZE)
+        expected[:len(valid_image)] = valid_image
+        expected[boot.MARKER_OFFSET:boot.TAIL_OFFSET] = boot.MARKER
+        self.assertEqual(stub.flash, expected)
 
 
 if __name__ == "__main__":

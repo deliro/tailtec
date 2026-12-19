@@ -6,10 +6,10 @@ use heapless::Vec;
 use tailtec_core::{
     netmap::{DerpIpv4, MapSnapshot, StunPort},
     stun::{BindingRequest, TRANSACTION_BYTES},
-    wireguard::{EntropySource, Peer},
+    wireguard::EntropySource,
 };
 
-use super::{HardwareEntropy, LiveMap, clock, valid_endpoint};
+use super::{HardwareEntropy, LiveMap, Peer, clock, valid_endpoint};
 
 const MAX_SERVERS: usize = 3;
 const WAIT: Duration = Duration::from_millis(700);

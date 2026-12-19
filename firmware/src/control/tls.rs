@@ -112,7 +112,7 @@ impl ServerVerifier<'_> {
     }
 
     fn require_rsa_memory(&mut self, phase: &str) -> Result<Option<StationRxQueueLimit>, TlsError> {
-        let rx_limit = if crate::network_status::snapshot().socks_active == 0 {
+        let rx_limit = if crate::network_status::socks_active() == 0 {
             None
         } else {
             Some(try_limit_station_rx_queue(STATION_RX_DURING_RSA).ok_or(TlsError::InternalError)?)

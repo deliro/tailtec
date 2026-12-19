@@ -35,15 +35,23 @@ fn capture_firmware_log(args: core::fmt::Arguments<'_>) {
 mod live_map;
 
 #[path = "../../firmware/src/network_status.rs"]
+#[allow(
+    unexpected_cfgs,
+    reason = "The shared module tests the Heltec path in this host crate."
+)]
 mod network_status;
 
 #[path = "../../firmware/src/socks5.rs"]
 mod socks5;
 
+#[path = "socks5_bridge/dial_failover.rs"]
+mod dial_failover;
 #[path = "socks5_bridge/early_data.rs"]
 mod early_data;
 #[path = "socks5_bridge/egress.rs"]
 mod egress;
+#[path = "socks5_bridge/preparation.rs"]
+mod preparation;
 
 async fn serve_borrowed(config: socks5::Config<'_>) -> Result<socks5::Outcome, &'static str> {
     let mut receive = [0xa5; 2048];
@@ -82,7 +90,7 @@ use embassy_futures::{
 };
 use embassy_net::{
     Config, Ipv4Cidr, Stack, StackResources, StaticConfigV4,
-    tcp::{ConnectError, TcpSendBuffer, TcpSocket, TcpSplice},
+    tcp::{ConnectError, SendBufferReturn, TcpSendBuffer, TcpSocket, TcpSplice},
 };
 use embassy_time::{Duration, Instant, MockDriver, Timer, with_timeout};
 use tailtec_core::{
@@ -1835,7 +1843,95 @@ async fn verify_wrapped_send_resize(outer: Stack<'_>, receiver: Stack<'_>, link:
 
     let spare = RECYCLED_TX_EXTENSION.lock().unwrap().take().unwrap();
     assert!(client.extend_send_buffer(test_tx_buffer(spare)));
+    verify_send_buffer_reclaim(&mut client, &mut target, link).await;
+
+    let spare = RECYCLED_TX_EXTENSION.lock().unwrap().take().unwrap();
+    assert!(client.extend_send_buffer(test_tx_buffer(spare)));
     drop(client);
+    assert!(RECYCLED_TX_EXTENSION.lock().unwrap().take().is_some());
+}
+
+async fn verify_send_buffer_reclaim(
+    client: &mut TcpSocket<'_>,
+    target: &mut TcpSocket<'_>,
+    link: &OuterLink,
+) {
+    let payload = b"abcdefghijklmnopqrstuvwx";
+    write_all(client, payload).await;
+    assert!(!client.reclaim_send_buffer());
+    let mut received = [0; 24];
+    for (queued, chunk) in [18, 12].into_iter().zip(received.chunks_mut(6)) {
+        wait_for_send_queue(client, queued).await;
+        read_exact(target, chunk).await;
+    }
+
+    // ACKs can make the queue fit while its entire tail still lives in the loan.
+    client.wait_send_buffer_reclaimable().await;
+    assert_eq!(client.send_queue(), 6);
+    assert!(!client.release_send_buffer());
+    let port = client.local_endpoint().unwrap().port;
+    link.drop_outer_data_once.set(Some(port));
+    read_exact(target, &mut received[12..18]).await;
+    wait_for_download_condition(|| link.drop_outer_data_once.get().is_none()).await;
+    assert_eq!(client.send_queue(), 6);
+
+    assert!(client.reclaim_send_buffer());
+    assert_eq!(client.send_capacity(), 8);
+    assert_eq!(client.send_queue(), 6);
+    assert!(!client.reclaim_send_buffer());
+    RECYCLED_TX_EXTENSION
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .fill(0xff);
+    read_exact(target, &mut received[18..]).await;
+    assert_eq!(&received, payload);
+    wait_for_send_queue(client, 0).await;
+
+    write_all(client, b"tail").await;
+    let mut tail = [0; 4];
+    read_exact(target, &mut tail).await;
+    assert_eq!(&tail, b"tail");
+}
+
+async fn verify_splice_send_buffer_return(
+    config: socks5::Config<'_>,
+    sender: Stack<'_>,
+    receiver: Stack<'_>,
+) {
+    let mut left_rx = [0; 32];
+    let mut left_tx = [0; 32];
+    let mut right_rx = [0; 32];
+    let mut right_tx = [0; 32];
+    let mut client_rx = [0; 2048];
+    let mut client_tx = [0; 32];
+    let mut target_rx = [0; 2048];
+    let mut target_tx = [0; 32];
+    let mut left = TcpSocket::new(config.overlay, &mut left_rx, &mut left_tx);
+    let mut right = TcpSocket::new(config.outer, &mut right_rx, &mut right_tx);
+    let mut client = TcpSocket::new(sender, &mut client_rx, &mut client_tx);
+    let mut target = TcpSocket::new(receiver, &mut target_rx, &mut target_tx);
+    let (accepted_client, accepted_target, client_connected, target_connected) = join4(
+        left.accept(PROXY_PORT),
+        target.accept(TARGET_PORT),
+        client.connect((OVERLAY, PROXY_PORT)),
+        right.connect((TARGET, TARGET_PORT)),
+    )
+    .await;
+    accepted_client.unwrap();
+    accepted_target.unwrap();
+    client_connected.unwrap();
+    target_connected.unwrap();
+
+    let storage = Box::leak(Box::new([0; 16]));
+    assert!(right.extend_send_buffer(test_tx_buffer(storage)));
+    let splice = Box::leak(Box::new(TcpSplice::new()));
+    let mut session = left.try_splice(&mut right, splice).unwrap();
+    let returned = session.release_send_buffers_by_side();
+    assert_eq!(returned.left, SendBufferReturn::NoReturn);
+    assert_eq!(returned.right, SendBufferReturn::Returned);
+    assert_eq!(session.release_send_buffers(), (false, false));
     assert!(RECYCLED_TX_EXTENSION.lock().unwrap().take().is_some());
 }
 
@@ -1857,6 +1953,7 @@ async fn verify_bridge(
         return;
     }
     verify_wrapped_send_resize(config.outer, receiver, outer_link).await;
+    verify_splice_send_buffer_return(config, sender, receiver).await;
     let upload: Vec<_> = (0..6_505_u16)
         .map(|part| part.wrapping_mul(29).to_le_bytes()[0])
         .collect();
@@ -1901,7 +1998,9 @@ fn relays_pipelined_payload_and_detects_fin_and_rst_over_real_tcp() {
     let fixture = std::thread::Builder::new()
         .stack_size(4 * 1024 * 1024)
         .spawn(|| {
+            dial_failover::verify();
             run_bridge_fixture(BridgeFixture::EarlyData);
+            run_bridge_fixture(BridgeFixture::Preparation);
             for layout in [
                 AutonomousLayout::DirectPrimaryExpanded,
                 AutonomousLayout::DirectContention,
@@ -1931,13 +2030,14 @@ async fn prepare_bridge(live: &LiveMap) -> Instant {
 enum BridgeFixture {
     Relay(AutonomousLayout),
     EarlyData,
+    Preparation,
 }
 
 impl BridgeFixture {
     const fn deadline(self) -> Duration {
         match self {
             Self::Relay(_) => Duration::from_secs(300),
-            Self::EarlyData => Duration::from_secs(30),
+            Self::EarlyData | Self::Preparation => Duration::from_secs(30),
         }
     }
 
@@ -1956,6 +2056,14 @@ impl BridgeFixture {
                     config, sender, receiver, hold, links, activity, layout,
                 ))
                 .await;
+            }
+            Self::Preparation => {
+                activity.select_peer(CLIENT);
+                let config = socks5::Config {
+                    activity: Some(activity),
+                    ..config
+                };
+                preparation::verify(config, sender, receiver).await;
             }
             Self::EarlyData => {
                 activity.select_peer(CLIENT);

@@ -1,12 +1,14 @@
 use core::{
     cell::Cell,
-    convert::Infallible,
     fmt::Write as _,
     future::{Future, pending, poll_fn},
     net::Ipv4Addr,
     pin::{Pin, pin},
     task::{Context, Poll},
 };
+
+#[cfg(not(feature = "headless-xiao"))]
+use core::convert::Infallible;
 
 use embassy_futures::join::join3;
 use embassy_futures::select::{Either, Either3, Either4, select, select3, select4};
@@ -17,15 +19,14 @@ use embassy_net::{
 };
 use embassy_time::{Duration, Instant, Timer, with_deadline, with_timeout};
 use esp_hal::{
-    Async,
     peripherals::WIFI,
     rng::{Rng, Trng},
     rtc_cntl::Rwdt,
-    uart::UartRx,
 };
 use esp_radio::wifi::{
     self, AuthenticationMethodConfig, ConnectionError, ControllerConfig, DisconnectReason,
-    Interface, WifiController, WifiError, ap::AccessPointConfig, sta::StationConfig,
+    Interface, StationAssociationError, WifiController, WifiError, ap::AccessPointConfig,
+    sta::StationConfig,
 };
 use esp_storage::FlashStorage;
 use heapless::String;
@@ -37,7 +38,13 @@ use tailtec_core::{
 };
 use zeroize::Zeroizing;
 
+#[cfg(feature = "headless-xiao")]
+mod profile_order;
 mod retry;
+
+use retry::StationAttemptError;
+#[cfg(feature = "headless-xiao")]
+use retry::station::{Action, Recovery, RestartResult, STABLE_PERIOD};
 
 use crate::control::{
     map::LiveMap,
@@ -45,11 +52,14 @@ use crate::control::{
 };
 use crate::storage::{Profile, Profiles, Storage};
 use crate::{
-    Status, Ui, clock_sync, control, dhcp, http, identity,
+    Services, clock_sync, control, dhcp, http, identity,
     net_runner::RunnerPoll,
-    network_status, portal,
+    portal,
+    serial::Serial,
     tunnel_bench::{SOCKS_PORT, SocksMode},
 };
+#[cfg(not(feature = "headless-xiao"))]
+use crate::{Status, Ui, network_status};
 
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY_DELAY: Duration = Duration::from_secs(5);
@@ -57,6 +67,21 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(300);
 const MAP_WATCH_DURATION: Duration = Duration::from_secs(300);
 const CLOCK_REFRESH_AGE: Duration = Duration::from_secs(12 * 60 * 60);
 const CLOCK_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+type StationCredentials<'a> = (&'a str, &'a str);
+
+fn station_profiles(profiles: Option<&Profiles>) -> impl Iterator<Item = StationCredentials<'_>> {
+    let saved = profiles
+        .into_iter()
+        .flat_map(Profiles::iter)
+        .map(|profile| (profile.ssid(), profile.password()));
+    #[cfg(feature = "headless-xiao")]
+    {
+        profile_order::with_fallbacks(saved, crate::embedded_profiles::iter())
+    }
+    #[cfg(not(feature = "headless-xiao"))]
+    saved
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Credentials {
@@ -107,7 +132,7 @@ enum State {
     Reconnecting(Retry),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Reconnect {
     Boot,
     Recovery,
@@ -115,7 +140,7 @@ enum Reconnect {
     Control,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Retry {
     reason: Reconnect,
     profile_index: usize,
@@ -130,6 +155,12 @@ impl Retry {
             at: Instant::now(),
         }
     }
+}
+
+#[cfg(feature = "headless-xiao")]
+enum RecoveryCheck {
+    Pending,
+    Complete,
 }
 
 enum Command {
@@ -230,7 +261,7 @@ impl Autonomous {
         profiles: Option<&Profiles>,
     ) -> Option<State> {
         self.back_off(received_map, retry_start);
-        let count = profiles.map_or(0, |profiles| profiles.iter().count());
+        let count = station_profiles(profiles).count();
         let next = self
             .failures
             .next_profile(network_failure, profile_index, count)?;
@@ -261,6 +292,28 @@ impl Autonomous {
                 .ok_or(error),
         }
     }
+
+    async fn prepare_request<'a>(
+        &mut self,
+        stack: Stack<'_>,
+        identity: Option<&'a identity::DeviceIdentity>,
+    ) -> Result<(&'a identity::DeviceIdentity, WatchRequest), &'static str> {
+        Timer::at(self.at).await;
+        let identity = identity.ok_or("identity")?;
+        let clock = self.prepare_clock(stack).await?;
+        if self.discovery.is_none() {
+            self.discovery = Some(control::direct::new_discovery()?);
+        }
+        Ok((
+            identity,
+            WatchRequest {
+                clock,
+                peer: None,
+                tcp_port: SOCKS_PORT,
+                udp_rx: None,
+            },
+        ))
+    }
 }
 
 struct WatchRequest {
@@ -270,6 +323,7 @@ struct WatchRequest {
     udp_rx: Option<(u16, [u8; 16])>,
 }
 
+#[derive(Clone, Copy)]
 enum ControlProbe {
     Key,
     Noise,
@@ -278,7 +332,7 @@ enum ControlProbe {
 }
 
 impl ControlProbe {
-    const fn label(&self) -> &'static str {
+    const fn label(self) -> &'static str {
         match self {
             Self::Key => "CONTROL",
             Self::Noise => "NOISE",
@@ -287,8 +341,6 @@ impl ControlProbe {
         }
     }
 }
-
-type Serial<'a> = Option<UartRx<'a, Async>>;
 
 #[allow(
     clippy::large_futures,
@@ -299,51 +351,82 @@ pub async fn check(
     device: WIFI<'_>,
     flash: FlashStorage<'_>,
     mut rx: Serial<'_>,
-    ui: &Ui,
+    services: &Services,
     watchdog: Rwdt,
 ) {
-    let Ok(mut radio) = WifiController::new(
-        device,
-        ControllerConfig::default()
-            // Cap vendor-owned frames at one full tunnel TCP receive burst.
-            .with_dynamic_rx_buf_num(20)
-            .with_rx_queue_size(crate::control::direct::WIFI_RX_QUEUE)
-            .with_tx_queue_size(16),
-    ) else {
+    let config = ControllerConfig::default()
+        // Cap vendor-owned frames at one full tunnel TCP receive burst.
+        .with_dynamic_rx_buf_num(20)
+        .with_rx_queue_size(crate::control::direct::WIFI_RX_QUEUE)
+        .with_tx_queue_size(16);
+    #[cfg(feature = "xiao-wifi-cpu1")]
+    let config = crate::wifi_cpu1::configure(config);
+    let Ok(mut radio) = WifiController::new(device, config) else {
         esp_println::println!("TAILTEC ERROR BOOT radio");
-        ui.status(Status::Idle);
-        ui.error("Radio setup failed");
+        #[cfg(not(feature = "headless-xiao"))]
+        services.ui.status(Status::Idle);
+        #[cfg(not(feature = "headless-xiao"))]
+        services.ui.error("Radio setup failed");
         return;
     };
     let Some(interface) = Interface::try_station() else {
         esp_println::println!("TAILTEC ERROR BOOT station");
-        ui.status(Status::Idle);
-        ui.error("Station unavailable");
+        #[cfg(not(feature = "headless-xiao"))]
+        services.ui.status(Status::Idle);
+        #[cfg(not(feature = "headless-xiao"))]
+        services.ui.error("Station unavailable");
         return;
     };
+    #[cfg(not(feature = "headless-xiao"))]
     let mac = interface.mac_address();
     // DHCP, DNS, the live map, both transports, and the SOCKS egress sockets.
     let mut resources =
         StackResources::<{ 5 + crate::network_status::SOCKS_CAPACITY as usize }>::new();
-    let (stack, mut runner) = embassy_net::new(
-        BudgetedStation {
-            interface,
-            rx_left: control::direct::STATION_RX_PER_POLL,
-        },
-        Config::dhcpv4(DhcpConfig::default()),
-        &mut resources,
-        random_seed(),
-    );
+    let driver = BudgetedStation {
+        interface,
+        rx_left: control::direct::STATION_RX_PER_POLL,
+    };
+    let config = Config::dhcpv4(DhcpConfig::default());
+    let seed = random_seed();
+    #[cfg(feature = "xiao-psram-cap32")]
+    let mut station_slot = crate::psram_capacity::STATION.lease();
+    #[cfg(feature = "xiao-psram-cap32")]
+    let mut extended = station_slot.as_mut().map(|slot| {
+        crate::psram_capacity::place(
+            slot.storage(),
+            crate::psram_capacity::StationResources::new(),
+        )
+        .unwrap_or_else(|| crate::psram_capacity::fallback("station resource size"))
+    });
+    #[cfg(feature = "xiao-psram-cap32")]
+    let (stack, mut runner) = match extended.as_mut() {
+        Some(extended) => embassy_net::new(driver, config, extended.get_mut(), seed),
+        None => embassy_net::new(driver, config, &mut resources, seed),
+    };
+    #[cfg(not(feature = "xiao-psram-cap32"))]
+    let (stack, mut runner) = embassy_net::new(driver, config, &mut resources, seed);
     let mut runner = pin!(runner.run());
-    let mut station = pin!(serve(&mut radio, stack, &mut rx, flash, mac, ui));
+    let mut station = pin!(serve(
+        &mut radio,
+        stack,
+        &mut rx,
+        flash,
+        #[cfg(not(feature = "headless-xiao"))]
+        mac,
+        services,
+    ));
     let runner_poll = RunnerPoll::new();
     join3(
         poll_fn(|cx| {
             runner_poll.defer();
             poll_watch(station.as_mut(), cx)
         }),
-        watch_station(stack, watchdog),
-        poll_fn(|cx| runner_poll.poll(runner.as_mut(), cx.waker())),
+        watch_station(
+            #[cfg(not(feature = "headless-xiao"))]
+            stack,
+            watchdog,
+        ),
+        poll_fn(|cx| profile_poll!(STATION, runner_poll.poll(runner.as_mut(), cx.waker()))),
     )
     .await;
 }
@@ -388,9 +471,13 @@ impl Driver for BudgetedStation {
     }
 }
 
-async fn watch_station(stack: Stack<'_>, mut watchdog: Rwdt) -> ! {
+async fn watch_station(
+    #[cfg(not(feature = "headless-xiao"))] stack: Stack<'_>,
+    mut watchdog: Rwdt,
+) -> ! {
     loop {
         // Sample both the radio link and DHCP even while a command owns the station.
+        #[cfg(not(feature = "headless-xiao"))]
         network_status::set_wifi_ready(stack.is_link_up() && stack.is_config_up());
         // A blocked station poll or failed Wi-Fi initialization leaves the hardware armed.
         watchdog.feed();
@@ -398,6 +485,7 @@ async fn watch_station(stack: Stack<'_>, mut watchdog: Rwdt) -> ! {
     }
 }
 
+#[cfg(not(feature = "headless-xiao"))]
 async fn sample_rssi(radio: &WifiController<'_>, stack: Stack<'_>, ui: &Ui) -> Infallible {
     loop {
         ui.sample_rssi.wait().await;
@@ -412,6 +500,35 @@ async fn sample_rssi(radio: &WifiController<'_>, stack: Stack<'_>, ui: &Ui) -> I
 
 async fn wait_station_down(stack: Stack<'_>) {
     select(stack.wait_link_down(), stack.wait_config_down()).await;
+}
+
+#[cfg(feature = "headless-xiao")]
+fn station_time() -> core::time::Duration {
+    core::time::Duration::from_micros(Instant::now().as_micros())
+}
+
+#[cfg(feature = "headless-xiao")]
+async fn station_until_stable(
+    stack: Stack<'_>,
+    recovery: &mut Recovery,
+    healthy_since: &mut Option<Instant>,
+) {
+    if let Some(since) = *healthy_since {
+        let deadline = since.saturating_add(Duration::from_secs(STABLE_PERIOD.as_secs()));
+        if matches!(
+            select(wait_station_down(stack), Timer::at(deadline)).await,
+            Either::Second(())
+        ) {
+            *recovery = recovery.observed_link(core::time::Duration::from_micros(
+                since.elapsed().as_micros(),
+            ));
+            *healthy_since = None;
+            esp_println::println!("TAILTEC WIFI {} STABLE", Instant::now().as_millis());
+            wait_station_down(stack).await;
+        }
+    } else {
+        wait_station_down(stack).await;
+    }
 }
 
 #[inline(never)]
@@ -442,19 +559,34 @@ async fn serve(
     stack: Stack<'_>,
     rx: &mut Serial<'_>,
     flash: FlashStorage<'_>,
-    mac: [u8; 6],
-    ui: &Ui,
+    #[cfg(not(feature = "headless-xiao"))] mac: [u8; 6],
+    services: &Services,
 ) {
     let (identity, mut storage, mut profiles) = load_station_storage(flash);
-    let mut state = boot_state(profiles.as_ref(), ui);
+    let mut state = boot_state(profiles.as_ref(), services);
     let mut watch_mode = WatchMode::Autonomous;
     let mut autonomous = Autonomous::now();
-    loop {
+    #[cfg(feature = "headless-xiao")]
+    let mut recovery = Recovery::default();
+    #[cfg(feature = "headless-xiao")]
+    let mut sweep_request = None;
+    #[cfg(feature = "headless-xiao")]
+    let mut healthy_since = None;
+    #[cfg(feature = "headless-xiao")]
+    let mut diagnostic = RecoveryCheck::Complete;
+    'station: loop {
         let command = match state {
             State::Idle => {
-                ui.status(Status::Idle);
-                read_input(rx, state, ui).await
+                #[cfg(not(feature = "headless-xiao"))]
+                services.ui.status(Status::Idle);
+                read_input(rx, state, services).await
             }
+            #[cfg(feature = "headless-xiao")]
+            State::Provisioning => {
+                state = resume(profiles.as_ref());
+                continue;
+            }
+            #[cfg(not(feature = "headless-xiao"))]
             State::Provisioning => {
                 let result = {
                     let mut setup = pin!(provision(
@@ -463,7 +595,7 @@ async fn serve(
                         storage.as_mut(),
                         rx,
                         mac,
-                        ui,
+                        services,
                         &mut profiles
                     ));
                     poll_fn(|cx| poll_watch(setup.as_mut(), cx)).await
@@ -475,7 +607,8 @@ async fn serve(
                     }
                     result => {
                         if let Err(error) = result {
-                            ui.error(error);
+                            #[cfg(not(feature = "headless-xiao"))]
+                            services.ui.error(error);
                             esp_println::println!("TAILTEC ERROR PROVISIONING {}", error);
                         }
                         state = resume(profiles.as_ref());
@@ -483,40 +616,75 @@ async fn serve(
                 }
                 continue;
             }
-            State::Connected(index) => {
-                ui.status(Status::Connected);
+            State::Connected(index) => 'connected: {
+                #[cfg(not(feature = "headless-xiao"))]
+                services.ui.status(Status::Connected);
+                #[cfg(feature = "headless-xiao")]
+                if matches!(diagnostic, RecoveryCheck::Pending) {
+                    let result = select3(
+                        station_until_stable(stack, &mut recovery, &mut healthy_since),
+                        read_input(rx, state, services),
+                        probe_station(stack),
+                    )
+                    .await;
+                    diagnostic = RecoveryCheck::Complete;
+                    match result {
+                        Either3::First(()) => {
+                            esp_println::println!("TAILTEC ERROR RECOVERY Wi-Fi");
+                            state = station_lost(index);
+                            autonomous.restart();
+                        }
+                        Either3::Second(command) => {
+                            diagnostic = RecoveryCheck::Pending;
+                            break 'connected command;
+                        }
+                        Either3::Third(Ok(())) => esp_println::println!("TAILTEC OK RECOVERY"),
+                        Either3::Third(Err(error)) => {
+                            esp_println::println!("TAILTEC ERROR RECOVERY {}", error);
+                        }
+                    }
+                    continue 'station;
+                }
+
                 let mode = core::mem::replace(&mut watch_mode, WatchMode::Autonomous);
                 let end = {
                     let mut watch = pin!(watch_map(
                         stack,
                         rx,
                         mode,
-                        ui,
+                        services,
                         identity.as_ref(),
                         &mut autonomous,
                         state,
                     ));
-                    match select(
-                        poll_fn(|cx| poll_watch(watch.as_mut(), cx)),
-                        sample_rssi(radio, stack, ui),
+                    let watch = poll_fn(|cx| poll_watch(watch.as_mut(), cx));
+                    #[cfg(feature = "headless-xiao")]
+                    let end = match select(
+                        station_until_stable(stack, &mut recovery, &mut healthy_since),
+                        watch,
                     )
                     .await
                     {
+                        Either::First(()) => {
+                            services.map.stop(false);
+                            WatchEnd::StationDown
+                        }
+                        Either::Second(end) => end,
+                    };
+                    #[cfg(not(feature = "headless-xiao"))]
+                    let end = match select(watch, sample_rssi(radio, stack, &services.ui)).await {
                         Either::First(end) => end,
                         Either::Second(never) => match never {},
-                    }
+                    };
+                    end
                 };
                 match end {
                     WatchEnd::StationDown => {
-                        esp_println::println!("TAILTEC RECOVERY DOWN");
-                        state = State::Reconnecting(Retry {
-                            profile_index: index,
-                            ..Retry::now(Reconnect::Recovery)
-                        });
+                        state = station_lost(index);
                         autonomous.restart();
-                        continue;
+                        continue 'station;
                     }
-                    WatchEnd::Input(command) => command,
+                    WatchEnd::Input(command) => break 'connected command,
                     WatchEnd::Finished {
                         received_map,
                         retry_start,
@@ -531,25 +699,124 @@ async fn serve(
                                 profiles.as_ref(),
                             )
                             .unwrap_or(state);
-                        continue;
+                        continue 'station;
                     }
                     WatchEnd::Finished { .. } | WatchEnd::RefreshTime => {
                         autonomous.restart();
-                        continue;
+                        continue 'station;
                     }
                 }
             }
+            #[cfg(feature = "headless-xiao")]
             State::Reconnecting(retry) => {
-                ui.status(match retry.reason {
+                healthy_since = None;
+                let profiles = profiles.as_ref();
+                if sweep_request != Some(retry) {
+                    recovery = recovery.begin(
+                        retry.profile_index,
+                        station_profiles(profiles).count(),
+                        core::time::Duration::from_micros(retry.at.as_micros()),
+                    );
+                    sweep_request = Some(retry);
+                }
+                match recovery.action(station_time()) {
+                    Action::NoProfiles => {
+                        state = State::Idle;
+                        continue;
+                    }
+                    Action::WaitUntil(at) => {
+                        let micros = u64::try_from(at.as_micros()).unwrap_or(u64::MAX);
+                        match select(
+                            Timer::at(Instant::from_micros(micros)),
+                            read_input(rx, state, services),
+                        )
+                        .await
+                        {
+                            Either::First(()) => continue,
+                            Either::Second(command) => command,
+                        }
+                    }
+                    Action::Restart(index) => {
+                        let began = station_time();
+                        // This transition and its outcome are synchronous under the station owner.
+                        // USB can cancel a wait, including association, but cannot split restart.
+                        recovery = recovery.restarted(began, restart_station(radio, stack, index));
+                        continue;
+                    }
+                    Action::Associate(index) => {
+                        let Some(profile) = station_profiles(profiles).nth(index) else {
+                            state = State::Idle;
+                            continue;
+                        };
+                        esp_println::println!(
+                            "TAILTEC WIFI {} TRY profile={}",
+                            Instant::now().as_millis(),
+                            index
+                        );
+                        let mut attempt = pin!(reconnect(radio, stack, profile));
+                        match select(
+                            poll_fn(|cx| poll_watch(attempt.as_mut(), cx)),
+                            read_input(rx, state, services),
+                        )
+                        .await
+                        {
+                            Either::First(Ok(())) => {
+                                recovery = recovery.dhcp_up();
+                                sweep_request = None;
+                                healthy_since = Some(Instant::now());
+                                if matches!(retry.reason, Reconnect::Diagnostic) {
+                                    diagnostic = RecoveryCheck::Pending;
+                                }
+                                report_station_connected(retry.reason);
+                                state = State::Connected(index);
+                                continue;
+                            }
+                            Either::First(Err(error)) => {
+                                let before = recovery.sweep_failures();
+                                let now = station_time();
+                                esp_println::println!(
+                                    "TAILTEC WIFI {} FAIL profile={} phase={}",
+                                    now.as_millis(),
+                                    index,
+                                    error.label()
+                                );
+                                recovery = recovery.attempt_failed(error, now);
+                                if recovery.sweep_failures() != before
+                                    && let Action::WaitUntil(at) = recovery.action(now)
+                                {
+                                    esp_println::println!(
+                                        "TAILTEC WIFI {} SWEEP failed={} pause_ms={}",
+                                        now.as_millis(),
+                                        recovery.sweep_failures(),
+                                        at.saturating_sub(now).as_millis()
+                                    );
+                                }
+                                continue;
+                            }
+                            Either::Second(command) => command,
+                        }
+                    }
+                }
+            }
+            #[cfg(not(feature = "headless-xiao"))]
+            State::Reconnecting(retry) => {
+                services.ui.status(match retry.reason {
                     Reconnect::Boot => Status::Connecting,
                     Reconnect::Recovery | Reconnect::Diagnostic | Reconnect::Control => {
                         Status::Recovering
                     }
                 });
-                let mut attempt = pin!(reconnect(radio, stack, profiles.as_ref(), retry, ui));
+                let mut attempt = pin!(reconnect(
+                    radio,
+                    stack,
+                    profiles.as_ref(),
+                    retry,
+                    #[cfg(not(feature = "headless-xiao"))]
+                    &services.ui,
+                ));
                 match select(
                     poll_fn(|cx| poll_watch(attempt.as_mut(), cx)),
-                    read_input(rx, state, ui),
+                    read_input(rx, state, services),
                 )
                 .await
                 {
@@ -563,6 +830,27 @@ async fn serve(
         };
 
         autonomous.restart();
+        #[cfg(feature = "headless-xiao")]
+        if let (State::Connected(index), Command::Control(probe)) = (state, &command) {
+            let mut probe = pin!(check_control(
+                stack,
+                rx,
+                *probe,
+                identity.as_ref(),
+                &services.map
+            ));
+            if matches!(
+                select(
+                    station_until_stable(stack, &mut recovery, &mut healthy_since),
+                    poll_fn(|cx| poll_watch(probe.as_mut(), cx)),
+                )
+                .await,
+                Either::First(())
+            ) {
+                state = station_lost(index);
+            }
+            continue;
+        }
         let mut dispatch = pin!(dispatch_command(
             command,
             radio,
@@ -571,11 +859,33 @@ async fn serve(
             storage.as_mut(),
             &mut profiles,
             state,
-            ui,
+            services,
             identity.as_ref(),
             &mut watch_mode,
         ));
-        state = poll_fn(|cx| poll_watch(dispatch.as_mut(), cx)).await;
+        let outcome = poll_fn(|cx| poll_watch(dispatch.as_mut(), cx)).await;
+        state = outcome.state();
+        #[cfg(feature = "headless-xiao")]
+        if matches!(outcome, CommandOutcome::ProfileAttempt(_)) {
+            sweep_request = None;
+            if matches!(state, State::Connected(_)) {
+                recovery = recovery.dhcp_up();
+                healthy_since = Some(Instant::now());
+            }
+        }
+    }
+}
+
+enum CommandOutcome {
+    State(State),
+    ProfileAttempt(State),
+}
+
+impl CommandOutcome {
+    const fn state(&self) -> State {
+        match *self {
+            Self::State(state) | Self::ProfileAttempt(state) => state,
+        }
     }
 }
 
@@ -595,33 +905,54 @@ async fn dispatch_command(
     storage: Option<&mut Storage<'_>>,
     profiles: &mut Option<Profiles>,
     state: State,
-    ui: &Ui,
+    services: &Services,
     identity: Option<&identity::DeviceIdentity>,
     watch_mode: &mut WatchMode,
-) -> State {
-    if let Command::Setup | Command::Profile | Command::Recover = command {
-        ui.map.stop(false);
+) -> CommandOutcome {
+    if matches!(command, Command::Profile | Command::Recover)
+        || (!cfg!(feature = "headless-xiao") && matches!(command, Command::Setup))
+    {
+        services.map.stop(false);
     }
-    match command {
-        Command::Setup => State::Provisioning,
+    let next = match command {
+        Command::Setup => {
+            #[cfg(feature = "headless-xiao")]
+            {
+                esp_println::println!("TAILTEC ERROR PROVISIONING use USB profile command");
+                state
+            }
+            #[cfg(not(feature = "headless-xiao"))]
+            State::Provisioning
+        }
         Command::Profile => {
             let Some(profile) = read_profile(rx).await else {
-                return state;
+                return CommandOutcome::State(state);
             };
-            ui.status(Status::Testing);
+            #[cfg(not(feature = "headless-xiao"))]
+            services.ui.status(Status::Testing);
             let result = check_and_save(radio, stack, storage, profile).await;
-            let next = save_profile_result(result, profiles, state, ui);
+            let next = save_profile_result(result, profiles, state, services);
             if matches!(next, State::Idle) {
                 let _ = disconnect(radio).await;
             }
-            next
+            return CommandOutcome::ProfileAttempt(next);
         }
         Command::SelectSaved => {
-            select_saved_network(radio, stack, rx, profiles.as_ref(), state, ui).await
+            return select_saved_network(radio, stack, rx, profiles.as_ref(), state, services)
+                .await;
         }
-        Command::Recover => request_recovery(radio, state).await,
+        Command::Recover => {
+            #[cfg(feature = "headless-xiao")]
+            {
+                request_recovery(state)
+            }
+            #[cfg(not(feature = "headless-xiao"))]
+            {
+                request_recovery(radio, state).await
+            }
+        }
         Command::Control(probe) => {
-            check_control(stack, rx, probe, identity, &ui.map).await;
+            check_control(stack, rx, probe, identity, &services.map).await;
             state
         }
         Command::WatchMap(mode) => {
@@ -629,15 +960,18 @@ async fn dispatch_command(
             state
         }
         Command::StopMap => state,
-    }
+    };
+    CommandOutcome::State(next)
 }
 
 fn save_profile_result(
     result: Result<(Profiles, usize), &'static str>,
     profiles: &mut Option<Profiles>,
     state: State,
-    ui: &Ui,
+    services: &Services,
 ) -> State {
+    #[cfg(feature = "headless-xiao")]
+    let _ = services;
     match result {
         Ok((saved, index)) => {
             *profiles = Some(saved);
@@ -645,7 +979,8 @@ fn save_profile_result(
             State::Connected(index)
         }
         Err(error) => {
-            ui.error(error);
+            #[cfg(not(feature = "headless-xiao"))]
+            services.ui.error(error);
             esp_println::println!("TAILTEC ERROR {}", error);
             if matches!(state, State::Reconnecting(_)) {
                 state
@@ -656,21 +991,45 @@ fn save_profile_result(
     }
 }
 
-fn boot_state(profiles: Option<&Profiles>, ui: &Ui) -> State {
+fn boot_state(profiles: Option<&Profiles>, services: &Services) -> State {
+    #[cfg(feature = "headless-xiao")]
+    let _ = services;
+    if station_profiles(profiles).next().is_some() {
+        return State::Reconnecting(Retry::now(Reconnect::Boot));
+    }
     match profiles {
-        Some(saved) if !saved.is_empty() => State::Reconnecting(Retry::now(Reconnect::Boot)),
+        #[cfg(feature = "headless-xiao")]
+        Some(_) => State::Idle,
+        #[cfg(not(feature = "headless-xiao"))]
         Some(_) => {
             esp_println::println!("TAILTEC BOOT NO PROFILES");
             State::Provisioning
         }
         None => {
             esp_println::println!("TAILTEC ERROR BOOT storage");
-            ui.error("Wi-Fi storage error");
+            #[cfg(not(feature = "headless-xiao"))]
+            services.ui.error("Wi-Fi storage error");
             State::Idle
         }
     }
 }
 
+#[cfg(feature = "headless-xiao")]
+fn request_recovery(state: State) -> State {
+    if let State::Connected(index) = state {
+        esp_println::println!("TAILTEC RECOVERY DOWN");
+        return State::Reconnecting(Retry {
+            profile_index: index,
+            ..Retry::now(Reconnect::Diagnostic)
+        });
+    }
+    if matches!(state, State::Idle) {
+        esp_println::println!("TAILTEC ERROR RECOVERY profile");
+    }
+    state
+}
+
+#[cfg(not(feature = "headless-xiao"))]
 async fn request_recovery(radio: &mut WifiController<'_>, state: State) -> State {
     match state {
         State::Idle => esp_println::println!("TAILTEC ERROR RECOVERY profile"),
@@ -689,30 +1048,74 @@ async fn request_recovery(radio: &mut WifiController<'_>, state: State) -> State
     state
 }
 
+fn station_lost(index: usize) -> State {
+    esp_println::println!("TAILTEC RECOVERY DOWN");
+    State::Reconnecting(Retry {
+        profile_index: index,
+        ..Retry::now(Reconnect::Recovery)
+    })
+}
+
+fn report_station_connected(reason: Reconnect) {
+    match reason {
+        Reconnect::Boot => esp_println::println!("TAILTEC OK BOOT DHCP"),
+        Reconnect::Recovery => esp_println::println!("TAILTEC OK RECOVERY DHCP"),
+        Reconnect::Diagnostic => {
+            #[cfg(feature = "headless-xiao")]
+            esp_println::println!("TAILTEC OK RECOVERY DHCP");
+            #[cfg(not(feature = "headless-xiao"))]
+            esp_println::println!("TAILTEC OK RECOVERY");
+        }
+        Reconnect::Control => esp_println::println!("TAILTEC OK WIFI SWITCH DHCP"),
+    }
+}
+
 fn resume(profiles: Option<&Profiles>) -> State {
-    if profiles.is_some_and(|saved| !saved.is_empty()) {
+    if station_profiles(profiles).next().is_some() {
         State::Reconnecting(Retry::now(Reconnect::Recovery))
     } else {
         State::Idle
     }
 }
 
-async fn read_input(rx: &mut Serial<'_>, state: State, ui: &Ui) -> Command {
-    match select(ui.setup.wait(), read_command(rx, state)).await {
+#[cfg(feature = "headless-xiao")]
+fn read_input<'rx, 'port>(
+    rx: &'rx mut Serial<'port>,
+    state: State,
+    _: &Services,
+) -> impl Future<Output = Command> + use<'rx, 'port> {
+    read_command(rx, state)
+}
+
+#[cfg(not(feature = "headless-xiao"))]
+async fn read_input(rx: &mut Serial<'_>, state: State, services: &Services) -> Command {
+    match select(services.ui.setup.wait(), read_command(rx, state)).await {
         Either::First(()) => Command::Setup,
         Either::Second(command) => command,
     }
 }
 
+#[cfg_attr(
+    feature = "headless-xiao",
+    allow(
+        dead_code,
+        reason = "The XIAO supervisor does not allocate or run the Heltec portal future."
+    )
+)]
 async fn provision(
     radio: &mut WifiController<'_>,
     station: Stack<'_>,
     mut storage: Option<&mut Storage<'_>>,
     rx: &mut Serial<'_>,
     mac: [u8; 6],
-    ui: &Ui,
+    services: &Services,
     profiles: &mut Option<Profiles>,
 ) -> Result<Option<(Profiles, usize)>, &'static str> {
+    #[cfg(feature = "headless-xiao")]
+    let _ = services;
+    if cfg!(feature = "headless-xiao") {
+        return Err("setup unavailable");
+    }
     let credentials = Credentials::new(mac).ok_or("setup randomness")?;
     let ap_config = credentials.config()?;
     let deadline = Instant::now().saturating_add(SETUP_TIMEOUT);
@@ -727,7 +1130,10 @@ async fn provision(
             esp_println::println!("TAILTEC WIFI setup {:?}", error);
             break Err("setup access point");
         }
-        ui.status(Status::Setup(credentials.clone(), previous_failed));
+        #[cfg(not(feature = "headless-xiao"))]
+        services
+            .ui
+            .status(Status::Setup(credentials.clone(), previous_failed));
         esp_println::println!("TAILTEC PROVISIONING READY");
         let profile = match listen_for_profile(
             rx,
@@ -742,7 +1148,8 @@ async fn provision(
             Ok(None) => break Ok(None),
             Err(error) => break Err(error),
         };
-        ui.status(Status::Testing);
+        #[cfg(not(feature = "headless-xiao"))]
+        services.ui.status(Status::Testing);
         match check_and_save(radio, station, storage.as_deref_mut(), profile).await {
             Ok(saved) => {
                 esp_println::println!("TAILTEC OK DHCP DNS TCP HTTP");
@@ -750,7 +1157,8 @@ async fn provision(
                 return Ok(Some(saved));
             }
             Err(error) => {
-                ui.error(error);
+                #[cfg(not(feature = "headless-xiao"))]
+                services.ui.error(error);
                 previous_failed = true;
                 esp_println::println!("TAILTEC ERROR {}", error);
             }
@@ -837,39 +1245,43 @@ async fn select_saved_network(
     rx: &mut Serial<'_>,
     profiles: Option<&Profiles>,
     state: State,
-    ui: &Ui,
-) -> State {
+    services: &Services,
+) -> CommandOutcome {
     let result = read_saved_ssid(rx).await.and_then(|ssid| {
-        let profiles = profiles.ok_or("storage")?;
-        profiles
-            .iter()
+        if !cfg!(feature = "headless-xiao") && profiles.is_none() {
+            return Err("storage");
+        }
+        station_profiles(profiles)
             .enumerate()
-            .find(|(_, saved)| saved.ssid() == ssid.as_str())
+            .find(|(_, (saved_ssid, _))| *saved_ssid == ssid.as_str())
             .ok_or("profile not saved")
     });
     let (index, profile) = match result {
         Ok(profile) => profile,
         Err(error) => {
             esp_println::println!("TAILTEC ERROR WIFI PROFILE {}", error);
-            return state;
+            return CommandOutcome::State(state);
         }
     };
-    ui.map.stop(false);
-    ui.status(Status::Testing);
+    services.map.stop(false);
+    #[cfg(not(feature = "headless-xiao"))]
+    services.ui.status(Status::Testing);
     let result = configure_and_probe(radio, stack, profile)
         .await
         .and_then(|()| stack.config_v4().ok_or("DHCP"));
-    match result {
+    let next = match result {
         Ok(config) => {
             esp_println::println!("TAILTEC OK WIFI PROFILE {}", config.address.address());
             State::Connected(index)
         }
         Err(error) => {
-            ui.error(error);
+            #[cfg(not(feature = "headless-xiao"))]
+            services.ui.error(error);
             esp_println::println!("TAILTEC ERROR WIFI PROFILE {}", error);
             resume(profiles)
         }
-    }
+    };
+    CommandOutcome::ProfileAttempt(next)
 }
 
 async fn read_saved_ssid(rx: &mut Serial<'_>) -> Result<String<32>, &'static str> {
@@ -897,7 +1309,7 @@ async fn check_and_save(
     profile: Profile,
 ) -> Result<(Profiles, usize), &'static str> {
     let store = storage.ok_or("storage")?;
-    configure_and_probe(radio, station, &profile).await?;
+    configure_and_probe(radio, station, (profile.ssid(), profile.password())).await?;
     let ssid = String::<32>::try_from(profile.ssid()).map_err(|_| "profile")?;
     let saved = store.save(profile).map_err(|error| {
         esp_println::println!("TAILTEC WIFI storage {:?}", error);
@@ -910,17 +1322,24 @@ async fn check_and_save(
     Ok((saved, index))
 }
 
+#[cfg(feature = "headless-xiao")]
+async fn reconnect(
+    radio: &mut WifiController<'_>,
+    stack: Stack<'_>,
+    profile: StationCredentials<'_>,
+) -> Result<(), StationAttemptError> {
+    configure_station(radio, stack, profile).await
+}
+
+#[cfg(not(feature = "headless-xiao"))]
 async fn reconnect(
     radio: &mut WifiController<'_>,
     stack: Stack<'_>,
     profiles: Option<&Profiles>,
     retry: Retry,
-    ui: &Ui,
+    #[cfg(not(feature = "headless-xiao"))] ui: &Ui,
 ) -> State {
-    let Some(profiles) = profiles else {
-        return State::Idle;
-    };
-    let mut candidates = profiles.iter().skip(retry.profile_index);
+    let mut candidates = station_profiles(profiles).skip(retry.profile_index);
     let Some(profile) = candidates.next() else {
         return State::Idle;
     };
@@ -928,19 +1347,17 @@ async fn reconnect(
     let result = if matches!(retry.reason, Reconnect::Diagnostic) {
         configure_and_probe(radio, stack, profile).await
     } else {
-        configure_station(radio, stack, profile).await
+        configure_station(radio, stack, profile)
+            .await
+            .map_err(StationAttemptError::label)
     };
     match result {
         Ok(()) => {
-            match retry.reason {
-                Reconnect::Boot => esp_println::println!("TAILTEC OK BOOT DHCP"),
-                Reconnect::Recovery => esp_println::println!("TAILTEC OK RECOVERY DHCP"),
-                Reconnect::Diagnostic => esp_println::println!("TAILTEC OK RECOVERY"),
-                Reconnect::Control => esp_println::println!("TAILTEC OK WIFI SWITCH DHCP"),
-            }
+            report_station_connected(retry.reason);
             State::Connected(retry.profile_index)
         }
         Err(error) => {
+            #[cfg(not(feature = "headless-xiao"))]
             ui.error(error);
             match retry.reason {
                 Reconnect::Boot => esp_println::println!("TAILTEC RETRY BOOT {}", error),
@@ -949,14 +1366,11 @@ async fn reconnect(
                 }
                 Reconnect::Control => esp_println::println!("TAILTEC RETRY WIFI SWITCH {}", error),
             }
-            let (profile_index, at) = if candidates.next().is_some() {
-                (retry.profile_index.saturating_add(1), Instant::now())
-            } else {
-                (0, Instant::now().saturating_add(RETRY_DELAY))
-            };
+            let (profile_index, delay_secs) =
+                retry::next_station_attempt(retry.profile_index, candidates.next().is_some());
             State::Reconnecting(Retry {
                 profile_index,
-                at,
+                at: Instant::now().saturating_add(Duration::from_secs(delay_secs)),
                 ..retry
             })
         }
@@ -971,6 +1385,16 @@ async fn read_command(rx: &mut Serial<'_>, state: State) -> Command {
         let mut byte = [0];
         // A disconnection or retry timer can win the select without consuming UART data.
         match rx.read_async(&mut byte).await {
+            #[cfg(feature = "xiao-forward-profile")]
+            Ok(1) if byte == *b"p" => crate::forward_profile::report(),
+            #[cfg(all(feature = "xiao-wg-dual", not(feature = "xiao-forward-profile")))]
+            Ok(1) if byte == *b"p" => crate::wg_dual::report(),
+            #[cfg(feature = "xiao-wifi-rx-stats")]
+            Ok(1) if byte == *b"m" => report_radio_rx(),
+            #[cfg(feature = "xiao-memory-diagnostics")]
+            Ok(1) if byte == *b"L" => crate::memory::trials::report_usb(),
+            #[cfg(feature = "headless-xiao")]
+            Ok(1) if byte == *b"T" => return Command::Setup,
             Ok(1) if byte == *b"?" => return Command::Profile,
             Ok(1) if byte == *b"S" => return Command::SelectSaved,
             Ok(1) if !matches!(state, State::Reconnecting(_)) && byte == *b"R" => {
@@ -1194,30 +1618,18 @@ async fn watch_map(
     stack: Stack<'_>,
     rx: &mut Serial<'_>,
     mode: WatchMode,
-    ui: &Ui,
+    services: &Services,
     identity: Option<&identity::DeviceIdentity>,
     autonomous: &mut Autonomous,
     state: State,
 ) -> WatchEnd {
     let automatic = matches!(mode, WatchMode::Autonomous);
     let request = if automatic {
-        match select3(wait_station_down(stack), read_input(rx, state, ui), async {
-            Timer::at(autonomous.at).await;
-            let identity = identity.ok_or("identity")?;
-            let clock = autonomous.prepare_clock(stack).await?;
-            if autonomous.discovery.is_none() {
-                autonomous.discovery = Some(control::direct::new_discovery()?);
-            }
-            Ok((
-                identity,
-                WatchRequest {
-                    clock,
-                    peer: None,
-                    tcp_port: SOCKS_PORT,
-                    udp_rx: None,
-                },
-            ))
-        })
+        match select3(
+            wait_station_down(stack),
+            read_input(rx, state, services),
+            autonomous.prepare_request(stack, identity),
+        )
         .await
         {
             Either3::First(()) => return WatchEnd::StationDown,
@@ -1233,7 +1645,7 @@ async fn watch_map(
     };
     let (identity, request) = match request {
         Ok(pair) => pair,
-        Err(error) => return watch_error(ui, mode, error, None, retry::RetryStart::Backoff),
+        Err(error) => return watch_error(services, mode, error, None, retry::RetryStart::Backoff),
     };
     let map_mode = if automatic {
         MapMode::Autonomous {
@@ -1247,18 +1659,26 @@ async fn watch_map(
     } else {
         Instant::now().saturating_add(MAP_WATCH_DURATION)
     };
-    let mut map = pin!(poll_map(stack, request.clock, identity, &ui.map, map_mode));
+    let mut map = pin!(poll_map(
+        stack,
+        request.clock,
+        identity,
+        &services.map,
+        map_mode
+    ));
     let discovery = autonomous.discovery.as_ref().filter(|_| automatic);
-    let mut peer = pin!(probe_peer(stack, identity, ui, mode, request, discovery));
+    let mut peer = pin!(probe_peer(
+        stack, identity, services, mode, request, discovery
+    ));
     let result = select4(
         wait_station_down(stack),
-        read_input(rx, state, ui),
+        read_input(rx, state, services),
         with_deadline(deadline, poll_fn(|cx| poll_watch(map.as_mut(), cx))),
         poll_fn(|cx| poll_watch(peer.as_mut(), cx)),
     )
     .await;
     let (received_map, retry_start) = finish_map(
-        &ui.map,
+        &services.map,
         match &result {
             Either4::Third(Ok(Err(error))) => Some(retry::WatchFailure::Map(error)),
             Either4::Fourth(Err(error)) => Some(retry::WatchFailure::Tunnel(error)),
@@ -1284,7 +1704,7 @@ async fn watch_map(
             WatchEnd::Input(command)
         }
         Either4::Third(Ok(Err(error))) | Either4::Fourth(Err(error)) => {
-            watch_error(ui, mode, error, received_map, retry_start)
+            watch_error(services, mode, error, received_map, retry_start)
         }
         Either4::Third(Err(_)) if automatic => WatchEnd::RefreshTime,
         Either4::Third(_) => {
@@ -1323,14 +1743,17 @@ pub fn poll_watch<F: Future>(future: Pin<&mut F>, cx: &mut Context<'_>) -> Poll<
 }
 
 fn watch_error(
-    ui: &Ui,
+    services: &Services,
     mode: WatchMode,
     error: &'static str,
     received_map: Option<Instant>,
     retry_start: retry::RetryStart,
 ) -> WatchEnd {
+    #[cfg(feature = "headless-xiao")]
+    let _ = services;
     if matches!(mode, WatchMode::Autonomous) {
-        ui.error(match error {
+        #[cfg(not(feature = "headless-xiao"))]
+        services.ui.error(match error {
             "map authorization" => "Tailscale approval",
             "map expired" => "Tailscale key expired",
             other => other,
@@ -1409,12 +1832,12 @@ async fn read_watch_request(
 async fn probe_peer(
     stack: Stack<'_>,
     identity: &identity::DeviceIdentity,
-    ui: &Ui,
+    services: &Services,
     mode: WatchMode,
     request: WatchRequest,
     discovery: Option<&Discovery>,
 ) -> Result<(), &'static str> {
-    let live = &ui.map;
+    let live = &services.map;
     let WatchRequest {
         clock,
         peer,
@@ -1481,7 +1904,7 @@ async fn probe_peer(
             service,
             path,
             discovery,
-            splice: ui.splice,
+            splice: services.splice,
         };
         let result = crate::tunnel_bench::probe(stack, identity, live, clock, peer, bench).await;
         if !matches!(mode, WatchMode::Autonomous) {
@@ -1667,8 +2090,12 @@ async fn read_profile(rx: &mut Serial<'_>) -> Option<Profile> {
 }
 
 async fn disconnect(radio: &mut WifiController<'_>) -> Result<(), &'static str> {
-    match with_timeout(DISCONNECT_TIMEOUT, radio.disconnect_async()).await {
-        Ok(Ok(_) | Err(WifiError::NotConnected)) => Ok(()),
+    #[cfg(feature = "headless-xiao")]
+    let disconnect = radio.cancel_station_association();
+    #[cfg(not(feature = "headless-xiao"))]
+    let disconnect = async { radio.disconnect_async().await.map(|_| ()) };
+    match with_timeout(DISCONNECT_TIMEOUT, disconnect).await {
+        Ok(Ok(()) | Err(WifiError::NotConnected)) => Ok(()),
         Ok(Err(error)) => {
             esp_println::println!("TAILTEC WIFI disconnect {:?}", error);
             Err("disconnect")
@@ -1688,74 +2115,158 @@ fn reset_dhcp(stack: Stack<'_>) {
 async fn configure_and_probe(
     radio: &mut WifiController<'_>,
     stack: Stack<'_>,
-    profile: &Profile,
+    profile: StationCredentials<'_>,
 ) -> Result<(), &'static str> {
-    configure_station(radio, stack, profile).await?;
+    configure_station(radio, stack, profile)
+        .await
+        .map_err(StationAttemptError::label)?;
     probe_station(stack).await
+}
+
+fn station_config(
+    (ssid, password): StationCredentials<'_>,
+) -> Result<StationConfig, StationAttemptError> {
+    Ok(StationConfig::default()
+        .with_ssid(ssid.try_into().map_err(|_| StationAttemptError::Profile)?)
+        .with_authentication(AuthenticationMethodConfig::Wpa2Personal(
+            password
+                .try_into()
+                .map_err(|_| StationAttemptError::Profile)?,
+        )))
+}
+
+#[cfg(feature = "headless-xiao")]
+fn restart_station(
+    radio: &mut WifiController<'_>,
+    stack: Stack<'_>,
+    index: usize,
+) -> RestartResult {
+    reset_dhcp(stack);
+    esp_println::println!(
+        "TAILTEC WIFI {} RESTART profile={}",
+        Instant::now().as_millis(),
+        index
+    );
+    match radio.restart_station() {
+        Ok(()) => {
+            esp_println::println!("TAILTEC WIFI {} RESTART OK", Instant::now().as_millis());
+            RestartResult::Started
+        }
+        Err(error) => {
+            use esp_radio::wifi::StationRestartError::{Configure, Start, Stop};
+            let (phase, cause) = match error {
+                Stop(cause) => ("stop", cause),
+                Configure(cause) => ("configure", cause),
+                Start(cause) => ("start", cause),
+            };
+            esp_println::println!(
+                "TAILTEC WIFI {} RESTART FAIL phase={} {:?}",
+                Instant::now().as_millis(),
+                phase,
+                cause
+            );
+            RestartResult::Uncertain
+        }
+    }
 }
 
 async fn configure_station(
     radio: &mut WifiController<'_>,
     stack: Stack<'_>,
-    profile: &Profile,
-) -> Result<(), &'static str> {
-    disconnect(radio).await?;
+    profile: StationCredentials<'_>,
+) -> Result<(), StationAttemptError> {
+    let config = station_config(profile)?;
+    disconnect(radio)
+        .await
+        .map_err(|_| StationAttemptError::Disconnect)?;
     reset_dhcp(stack);
-    let config = StationConfig::default()
-        .with_ssid(profile.ssid().try_into().map_err(|_| "profile")?)
-        .with_authentication(AuthenticationMethodConfig::Wpa2Personal(
-            profile.password().try_into().map_err(|_| "profile")?,
-        ));
-    if let Err(error) = radio.set_config(&wifi::Config::Station(config)) {
-        esp_println::println!("TAILTEC WIFI set_config {:?}", error);
-        return Err("association");
-    }
-    connect_station(radio, stack).await
-}
-
-async fn connect_station(
-    radio: &mut WifiController<'_>,
-    stack: Stack<'_>,
-) -> Result<(), &'static str> {
+    #[cfg(not(feature = "headless-xiao"))]
+    radio
+        .set_config(&wifi::Config::Station(config))
+        .map_err(|error| {
+            esp_println::println!("TAILTEC WIFI set_config {:?}", error);
+            StationAttemptError::Association
+        })?;
     let association = async {
-        let result = radio.connect_async().await;
+        #[cfg(feature = "headless-xiao")]
+        let result = radio.associate_station(&config).await;
+        #[cfg(not(feature = "headless-xiao"))]
+        let result = radio
+            .connect_async()
+            .await
+            .map(|_| ())
+            .map_err(StationAssociationError::Attempt);
         if matches!(
             &result,
-            Err(ConnectionError::Failed(info))
+            Err(StationAssociationError::Attempt(ConnectionError::Failed(info)))
                 if info.reason == DisconnectReason::AuthenticationExpired
         ) {
             esp_println::println!("TAILTEC WIFI retry after AuthenticationExpired");
             Timer::after_millis(500).await;
-            radio.connect_async().await
+            #[cfg(feature = "headless-xiao")]
+            {
+                radio.associate_station(&config).await
+            }
+            #[cfg(not(feature = "headless-xiao"))]
+            {
+                radio
+                    .connect_async()
+                    .await
+                    .map(|_| ())
+                    .map_err(StationAssociationError::Attempt)
+            }
         } else {
             result
         }
     };
     match with_timeout(Duration::from_secs(20), association).await {
-        Ok(Ok(_)) => (),
-        Ok(Err(ConnectionError::Failed(info))) => {
-            esp_println::println!("TAILTEC WIFI connect rejected {:?}", info.reason);
-            return Err("association");
+        Ok(Ok(())) => (),
+        Ok(Err(StationAssociationError::Profile(error))) => {
+            esp_println::println!("TAILTEC WIFI profile rejected {:?}", error);
+            return Err(StationAttemptError::Profile);
         }
-        Ok(Err(ConnectionError::WifiError(error))) => {
+        Ok(Err(StationAssociationError::Prepare(error))) => {
+            esp_println::println!("TAILTEC WIFI prepare {:?}", error);
+            return Err(StationAttemptError::Prepare);
+        }
+        Ok(Err(StationAssociationError::Attempt(ConnectionError::Failed(info)))) => {
+            esp_println::println!("TAILTEC WIFI connect rejected {:?}", info.reason);
+            return Err(StationAttemptError::Association);
+        }
+        Ok(Err(StationAssociationError::Attempt(ConnectionError::WifiError(error)))) => {
             esp_println::println!("TAILTEC WIFI connect {:?}", error);
-            return Err("association");
+            return Err(StationAttemptError::Association);
         }
         Ok(Err(_)) => {
             esp_println::println!("TAILTEC WIFI connect failed");
-            return Err("association");
+            return Err(StationAttemptError::Association);
         }
         Err(_) => {
             esp_println::println!("TAILTEC WIFI connect timeout");
-            return Err("association");
+            return Err(StationAttemptError::Association);
         }
     }
     with_timeout(Duration::from_secs(25), stack.wait_config_up())
         .await
-        .map_err(|_| "DHCP")?;
-    let ip = stack.config_v4().ok_or("DHCP")?;
+        .map_err(|_| StationAttemptError::Dhcp)?;
+    let ip = stack.config_v4().ok_or(StationAttemptError::Dhcp)?;
     esp_println::println!("TAILTEC DHCP {}", ip.address);
+    #[cfg(feature = "xiao-wifi-rx-stats")]
+    report_radio_rx();
     Ok(())
+}
+
+#[cfg(feature = "xiao-wifi-rx-stats")]
+fn report_radio_rx() {
+    let stats = esp_radio::wifi::take_station_rx_stats();
+    esp_println::println!(
+        "TAILTEC WIFI RX callback_cores=0x{:x} irq_cores=0x{:x} peak={} capacity={} drops={}",
+        stats.callback_cores,
+        stats.irq_cores,
+        stats.peak,
+        stats.capacity,
+        stats.drops
+    );
 }
 
 async fn probe_station(stack: Stack<'_>) -> Result<(), &'static str> {

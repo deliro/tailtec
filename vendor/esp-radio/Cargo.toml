@@ -227,6 +227,8 @@ default-target = "riscv32imac-unknown-none-elf"
 ignored = ["esp-rom-sys"]
 
 [features]
+tailtec-wifi-cpu1 = ["tailtec-wifi-rx-stats"]
+tailtec-wifi-rx-stats = []
 __docs_build = []
 __has_unstable_feature_enabled = []
 ble = [

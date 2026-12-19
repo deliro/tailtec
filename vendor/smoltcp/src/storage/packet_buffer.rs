@@ -200,8 +200,8 @@ impl<'a, H> PacketBuffer<'a, H> {
         })
     }
 
-    /// Dequeue a single packet from the buffer, and return a reference to its payload
-    /// as well as its header, or return `Err(Error::Exhausted)` if the buffer is empty.
+    /// Dequeue a packet as its header and payload, or return `Err(Empty)` if the buffer is empty.
+    #[cfg_attr(feature = "tailtec-udp-stack-audit", inline(never))]
     pub fn dequeue(&mut self) -> Result<(H, &mut [u8]), Empty> {
         self.dequeue_padding();
 

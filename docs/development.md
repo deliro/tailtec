@@ -373,3 +373,55 @@ caffeinate -i python3 -B -u scripts/socks-endurance.py \
 Одна смешанная серия совмещает короткий запрос на 1 КиБ с отправкой или получением 512 КиБ через прокси. Один пик занимает все 24 соединения и проверяет передачу 1,5 МиБ суммарно в обе стороны. Восьми вкладкам соответствуют 64 запроса к тестовому HTTP-серверу. Результаты Chromium приведены отдельно для прямого контроля с Mac и для SOCKS. Интервалы задают плановые старты. Если пик или браузер занимают следующий интервал, журнал сохраняет число пропусков. Для фактической интенсивности делите подтверждённые полезные байты через SOCKS на полное время наблюдения. Загрузку CPU платы измеряют отдельно.
 
 Для непрерывной двунаправленной передачи с немедленным запуском следующего потока используйте [профиль непрерывной нагрузки SOCKS5](socks-saturation.md). Его можно запустить вместе с `socks-endurance.py` и сохранить окна для 24 соединений и восстановления Wi-Fi.
+
+## XIAO ESP32-S3 без дисплея
+
+Профиль `headless-xiao` поддерживает до четырёх встроенных Wi-Fi-профилей WPA2. Имя сети должно занимать 1–32 байта в UTF-8. Пароль должен занимать 8–63 байта в UTF-8 или состоять из 64 шестнадцатеричных цифр. Передайте первую сеть в `TAILTEC_WIFI_SSID` и `TAILTEC_WIFI_PASSWORD`, дополнительные пары используют суффиксы `_2`, `_3` и `_4`. Если задаёте одну переменную пары, задайте и вторую. Пример для zsh на macOS запрашивает пароли без эха и оставляет переменные в дочерней оболочке. Чтобы пропустить дополнительный профиль, оставьте его имя пустым.
+
+```zsh
+. .tools/export-esp.sh
+(
+  umask 077
+  for TAILTEC_SUFFIX in '' _2 _3 _4; do
+    TAILTEC_PROFILE_NUM=${TAILTEC_SUFFIX#_}
+    IFS= read -r "TAILTEC_PROFILE_SSID?Имя сети ${TAILTEC_PROFILE_NUM:-1}: " || exit
+    if [[ -z "$TAILTEC_PROFILE_SSID" && -n "$TAILTEC_SUFFIX" ]]; then
+      unset "TAILTEC_WIFI_SSID$TAILTEC_SUFFIX" "TAILTEC_WIFI_PASSWORD$TAILTEC_SUFFIX"
+      continue
+    fi
+    IFS= read -rs 'TAILTEC_PROFILE_PASSWORD?Пароль WPA2: ' || exit
+    printf '\n'
+    export "TAILTEC_WIFI_SSID$TAILTEC_SUFFIX=$TAILTEC_PROFILE_SSID"
+    export "TAILTEC_WIFI_PASSWORD$TAILTEC_SUFFIX=$TAILTEC_PROFILE_PASSWORD"
+  done
+  export CARGO_TARGET_DIR="$PWD/target/headless-xiao"
+  (cd firmware && cargo +esp build --profile xiao-proxy --locked --no-default-features --features xiao-psram-cap32,xiao-memory-diagnostics) || exit
+  TAILTEC_ELF="$CARGO_TARGET_DIR/xtensa-esp32s3-none-elf/xiao-proxy/tailtec-firmware"
+  python3 scripts/check-xtensa-stack.py --require-standby --require-control-map "$TAILTEC_ELF" || exit
+  python3 scripts/direct-boot.py pack "$TAILTEC_ELF" "$CARGO_TARGET_DIR/tailtec-direct.bin"
+)
+```
+
+Встроенные пароли находятся в ELF и в упакованном образе. Храните весь каталог `target/headless-xiao` в закрытом месте. Сборка по умолчанию использует профиль `heltec` с UART и OLED.
+
+Для рабочей XIAO с 64 соединениями используйте профиль `xiao-proxy-net` в команде сборки и в пути к ELF. В примере выше, внутри той же оболочки с профилями Wi-Fi, выполните сборку следующей командой.
+
+```sh
+(cd firmware && ESP_HAL_CONFIG_DATA_CACHE_LINE_SIZE=64B cargo +esp build \
+  --profile xiao-proxy-net --locked --no-default-features \
+  --features xiao-psram-adaptive-cap64,xiao-memory-diagnostics,xiao-route-scratch,xiao-wg-hot-iram,xiao-wg-fast-rounds,xiao-wifi-cpu1,xiao-psram-xip,xiao-psram-80,xiao-word-dataplane,xiao-egress-candidates,embassy-net/tailtec-udp-stack-audit) || exit
+```
+
+При проверке ELF добавьте `--require-station-recovery` к `--require-standby --require-control-map`. На холодном старте плата подбирает задержку для Octal PSRAM 80 МГц, проверяет 8 МиБ и сверяет исполняемый образ перед переносом инструкций и констант в PSRAM. В USB-журнале успешному запуску соответствуют `TAILTEC PSRAM OCTAL 80`, `TAILTEC PSRAM FULL TEST`, `TAILTEC XIP verified` и `TAILTEC WIFI AFFINITY task=1 application=0`. При неудачной калибровке прошивка возвращается к 40 МГц.
+
+Для установки на XIAO подключите кабель к разъёму USB платы. Укажите её последовательный порт и образ, упакованный из выбранного профиля XIAO. Из корня репозитория в zsh выполните:
+
+```zsh
+IFS= read -r 'XIAO_PORT?Порт XIAO: ' || exit
+umask 077
+XIAO_BACKUP="$(mktemp -d target/xiao-install.XXXXXXXX)/backup"
+.tools/esptool/bin/python scripts/direct-boot.py install \
+  --port "$XIAO_PORT" --backup "$XIAO_BACKUP" target/headless-xiao/tailtec-direct.bin
+```
+
+После сверки нажмите RESET. Для ручного входа в загрузчик удерживайте BOOT, кратко нажмите RESET, отпустите BOOT и запустите установщик с `--before no_reset`.

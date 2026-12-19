@@ -1,3 +1,6 @@
+#[cfg(feature = "xiao-flash-dio80")]
+pub mod dio80;
+
 use esp_hal::peripherals::{EFUSE, EXTMEM, SPI0, SPI1, SYSTEM};
 use esp_storage::FlashStorage;
 
@@ -35,6 +38,19 @@ unsafe extern "C" {
 
 pub fn optimize(flash: &mut FlashStorage<'_>) -> bool {
     validate(flash).is_ok() && critical_section::with(|_| configure())
+}
+
+#[cfg(feature = "xiao-psram-windows")]
+pub fn verify_dio40(flash: &mut FlashStorage<'_>) -> bool {
+    let spi0 = SPI0::regs();
+    let spi1 = SPI1::regs();
+    spi0.ctrl().read().fread_dio().bit()
+        && spi1.ctrl().read().fread_dio().bit()
+        && spi0.core_clk_sel().read().core_clk_sel().bits() == 0
+        && spi0.clock().read().bits() == DIVIDE_BY_TWO
+        && spi1.clock().read().bits() == DIVIDE_BY_TWO
+        && validate(flash).is_ok()
+        && mapped_probe_matches()
 }
 
 #[esp_hal::ram]
@@ -146,7 +162,7 @@ fn rom_uses_default_dummy_cycles() -> bool {
     unsafe_code,
     reason = "ROM reads initialized flash into an aligned private stack buffer without writes."
 )]
-fn settings_fingerprint() -> Option<u32> {
+pub fn settings_fingerprint() -> Option<u32> {
     const BLOCK_BYTES: u32 = 256;
     let mut block = [0u32; (BLOCK_BYTES / 4) as usize];
     let mut hash = 0u32;
@@ -170,7 +186,7 @@ fn settings_fingerprint() -> Option<u32> {
     unsafe_code,
     reason = "Observe genuine cached DROM reads instead of the constant folded source."
 )]
-fn mapped_probe_matches() -> bool {
+pub fn mapped_probe_matches() -> bool {
     let probe = MAPPED_PROBE.0.as_ptr();
     // SAFETY: Each word is inside the aligned, fixed-size DROM sentinel.
     invalidate_mapped_probe()

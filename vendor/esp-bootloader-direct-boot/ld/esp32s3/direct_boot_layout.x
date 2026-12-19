@@ -287,6 +287,11 @@ SECTIONS {
     _rodata_end = ABSOLUTE(.);
   } > RODATA
 
+  /* Direct-boot IROM and DROM share a linear flash mapping. The optional
+     PSRAM XIP trial relocates entire 64 KiB pages covering these sections. */
+  _tailtec_xip_start = ABSOLUTE(DROM_BASE + (LOADADDR(.text) & ~0xffff));
+  _tailtec_xip_end = ABSOLUTE(DROM_BASE + ALIGN(LOADADDR(.rodata) + SIZEOF(.rodata), 0x10000));
+
   /* `#[ram(reclaimed)]` is not available with direct boot, these stay empty. They define the
      symbols the runtime reads. */
   .dram2_uninit.bss (NOLOAD) : ALIGN(4)

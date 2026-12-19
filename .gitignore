@@ -35,3 +35,6 @@ backup.json
 .env
 .env.*
 tailtec-login*.txt
+
+# Local repository index
+.codegraph/

@@ -17,3 +17,9 @@ The patch in `src/tcp.rs` gives a socket a lease on static send storage, wakes t
 The crates.io package `0.13.1` identifies upstream `smoltcp-rs/smoltcp` revision `e347a1e2d3ac33c5ce2c0c114e24b85ae23c4897`. The upstream archive SHA-256 is `5f73d40463bba65efc9adc6370b56df76d563cc46e2482bba58351b4afb7535e`.
 
 The patch in `src/socket/tcp.rs` and `src/storage/` makes the live TCP send ring extensible without copying queued bytes. The socket returns the extension after ACKs drain it, and the ring preserves queued sequence offsets for retransmission. The package's [0BSD license](smoltcp/LICENSE-0BSD.txt) is included.
+
+## wireguard-sans-io
+
+The crates.io package `1.0.0` identifies upstream `mjsabby/wireguard-sans-io` revision `1ea6cda4e88fe43e5e0d7e9d452c59a8c88a0a1f`. The upstream archive SHA-256 is `d4fc121e899ba74996f51ee00b16c12968d7570c83c64642e61bf7843cd21771`.
+
+The patch in `src/crypto/poly1305.rs` keeps the block and key limbs in 32-bit registers until widening for multiplication. Products and accumulation retain their 64-bit precision. The upstream [MIT license](wireguard-sans-io/LICENSE-MIT) and [Apache 2.0 license](wireguard-sans-io/LICENSE-APACHE) are included.

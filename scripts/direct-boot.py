@@ -184,7 +184,7 @@ def verify_readback(stub, expected):
         raise ValueError(f"readback differs at 0x{offset:06x}; keep the board in the downloader")
 
 
-def write_flash(writer, stub, regions):
+def write_flash(writer, stub, regions, *, erase_all=False):
     inputs = []
     for address, data in regions:
         image = io.BytesIO(data)
@@ -196,8 +196,20 @@ def write_flash(writer, stub, regions):
         addr_filename=inputs, chip="esp32s3", compress=True, no_compress=False,
         no_stub=False, force=False, flash_size="keep", flash_mode="keep",
         flash_freq="keep", encrypt=False, encrypt_files=None,
-        ignore_flash_encryption_efuse_setting=False, erase_all=False,
+        ignore_flash_encryption_efuse_setting=False, erase_all=erase_all,
     ))
+
+
+def write_direct_image(writer, stub, image, expected, *, write_marker, erase_all=False):
+    size = (len(image) + SECTOR_SIZE - 1) // SECTOR_SIZE * SECTOR_SIZE
+    image = image.ljust(size, b"\xff")
+    regions = [(0, image[:LEGACY_GAP_START]), (LEGACY_GAP_END, image[LEGACY_GAP_END:])]
+    if write_marker:
+        regions.append((MARKER_OFFSET, MARKER))
+    for address, data in regions:
+        expected[address:address + len(data)] = data
+    write_flash(writer, stub, regions, erase_all=erase_all)
+    verify_readback(stub, expected)
 
 
 def install(writer, stub, args, image, mac):
@@ -205,18 +217,17 @@ def install(writer, stub, args, image, mac):
     layout = classify(previous)
     print(f"Preflight layout: {layout}", flush=True)
     save_backup(args.backup, previous, mac, layout)
-    size = (len(image) + SECTOR_SIZE - 1) // SECTOR_SIZE * SECTOR_SIZE
-    image = image.ljust(size, b"\xff")
-    regions = [(0, image[:LEGACY_GAP_START]), (LEGACY_GAP_END, image[LEGACY_GAP_END:])]
-    expected = bytearray(previous)
-    for address, data in regions:
-        expected[address:address + len(data)] = data
-    if layout != "direct":
-        regions.append((MARKER_OFFSET, MARKER))
-        expected[MARKER_OFFSET:TAIL_OFFSET] = MARKER
-    write_flash(writer, stub, regions)
-    verify_readback(stub, expected)
+    write_direct_image(writer, stub, image, bytearray(previous), write_marker=layout != "direct")
     print("Verified ROM image, layout marker and unchanged flash, including node settings.")
+
+
+def install_erasing(writer, stub, image, mac):
+    print(f"Erasing all flash on {mac} without a backup.", flush=True)
+    write_direct_image(
+        writer, stub, image, bytearray(b"\xff") * FLASH_SIZE,
+        write_marker=True, erase_all=True,
+    )
+    print("Verified ROM image, layout marker and erased flash outside the written regions.")
 
 
 def provision(args):
@@ -230,10 +241,10 @@ def provision(args):
         raise ValueError(f"expected esptool {ESPTOOL_VERSION}, got {esptool.__version__}")
     if args.baud < 115200:
         raise ValueError("UART baud must be at least 115200")
-    if args.action == "install":
+    if args.action != "restore":
         image = args.image.read_bytes()
         check_image(image)
-        if args.backup.exists():
+        if args.action == "install" and args.backup.exists():
             raise ValueError("choose a new backup directory")
     else:
         image, backup_mac = load_backup(args.backup)
@@ -251,6 +262,8 @@ def provision(args):
                 stub.change_baud(args.baud)
             if args.action == "install":
                 install(esp_write_flash, stub, args, image, mac)
+            elif args.action == "install-erasing":
+                install_erasing(esp_write_flash, stub, image, mac)
             else:
                 write_flash(esp_write_flash, stub, [(0, image)])
                 verify_readback(stub, image)
@@ -268,15 +281,22 @@ def main():
     pack_cmd.add_argument("image", type=Path)
     for name, help_text in (
         ("install", "back up the board, install or upgrade, and verify"),
+        ("install-erasing", "erase all flash without a backup, install, and verify"),
         ("restore", "restore and verify the backup on its original board"),
     ):
-        command = commands.add_parser(name, help=help_text)
+        command = commands.add_parser(name, help=help_text, description=help_text)
         command.add_argument("--port", required=True)
         command.add_argument("--baud", type=int, default=DEFAULT_BAUD)
         command.add_argument("--before", choices=("default_reset", "no_reset"), default="default_reset")
-        command.add_argument("--backup", required=True, type=Path)
-        if name == "install":
-            command.add_argument("image", type=Path)
+        if name != "install-erasing":
+            command.add_argument("--backup", required=True, type=Path)
+        if name != "restore":
+            command.add_argument("image", type=Path, help="packed ROM direct boot image")
+        if name == "install-erasing":
+            command.epilog = (
+                "Use for a first installation only when all existing data may be lost. "
+                "For a board already in the ROM downloader, use --before no_reset."
+            )
     args = parser.parse_args()
 
     try:

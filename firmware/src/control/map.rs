@@ -34,6 +34,9 @@ impl LiveMap {
 
     // Readers must finish synchronously and recheck on each packet.
     pub fn with_snapshot<T>(&self, read: impl FnOnce(&MapSnapshot) -> T) -> Option<T> {
+        #[cfg(target_arch = "xtensa")]
+        #[cfg(feature = "xiao-forward-profile")]
+        let _scope = tailtec_core::wireguard::profile::map_read();
         if !self.is_available() {
             return None;
         }

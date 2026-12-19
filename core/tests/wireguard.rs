@@ -2,11 +2,13 @@
 
 use core::net::{IpAddr, Ipv4Addr};
 
+#[cfg(feature = "wireguard-traffic")]
+use tailtec_core::wireguard::Traffic;
 use tailtec_core::{
     netmap::{Destination, FilterRule, IpPrefix, IpRange, MapSnapshot, MapUpdate, Node, Rules},
     wireguard::{
         EchoProbe, Encapsulated, Error, Ingress, MAX_DATAGRAM_BYTES, Now, Peer, PollOutput, Source,
-        Traffic, echo_reply,
+        echo_reply,
     },
 };
 use wireguard_sans_io::{StaticSecret, testing::DeterministicRng};
@@ -177,13 +179,17 @@ fn peer_initialization_preserves_existing_storage_on_invalid_map_binding() {
     reason = "One flow checks replay and revocation against an established tunnel."
 )]
 fn echo_round_trip_authenticates_sender_rejects_replay_and_obeys_live_revocation() {
+    #[cfg(feature = "wireguard-traffic")]
     static INITIATOR_TRAFFIC: Traffic = Traffic::new();
+    #[cfg(feature = "wireguard-traffic")]
     static RESPONDER_TRAFFIC: Traffic = Traffic::new();
     let mut left = map(1, 2);
     let right = map(2, 1);
     let mut initiator = Peer::new(&left, [1; 32], address(2), NOW).unwrap();
     let mut responder = Peer::new(&right, [2; 32], address(1), NOW).unwrap();
+    #[cfg(feature = "wireguard-traffic")]
     initiator.track_traffic(&INITIATOR_TRAFFIC);
+    #[cfg(feature = "wireguard-traffic")]
     responder.track_traffic(&RESPONDER_TRAFFIC);
     let mut initiator_rng = DeterministicRng::new(1);
     let mut responder_rng = DeterministicRng::new(2);
@@ -229,7 +235,9 @@ fn echo_round_trip_authenticates_sender_rejects_replay_and_obeys_live_revocation
         ),
         Ok(Ingress::Keepalive)
     ));
+    #[cfg(feature = "wireguard-traffic")]
     assert_eq!(INITIATOR_TRAFFIC.totals(), (0, 0));
+    #[cfg(feature = "wireguard-traffic")]
     assert_eq!(RESPONDER_TRAFFIC.totals(), (0, 0));
 
     let Encapsulated::Transport(wire) = initiator
@@ -259,6 +267,7 @@ fn echo_round_trip_authenticates_sender_rejects_replay_and_obeys_live_revocation
         ),
         Err(Error::Protocol(_))
     ));
+    #[cfg(feature = "wireguard-traffic")]
     assert_eq!(RESPONDER_TRAFFIC.totals(), (0, 0));
     let Ingress::Data(request) = responder
         .decapsulate(
@@ -294,8 +303,11 @@ fn echo_round_trip_authenticates_sender_rejects_replay_and_obeys_live_revocation
         panic!("expected decrypted response")
     };
     assert!(echo.matches_reply(reply));
+    #[cfg(feature = "wireguard-traffic")]
     let ip_bytes = u32::try_from(echo.request().len()).unwrap();
+    #[cfg(feature = "wireguard-traffic")]
     assert_eq!(INITIATOR_TRAFFIC.totals(), (ip_bytes, 0));
+    #[cfg(feature = "wireguard-traffic")]
     assert_eq!(RESPONDER_TRAFFIC.totals(), (ip_bytes, 0));
     assert!(matches!(
         initiator.decapsulate(
@@ -308,6 +320,7 @@ fn echo_round_trip_authenticates_sender_rejects_replay_and_obeys_live_revocation
         ),
         Err(Error::Protocol(wireguard_sans_io::Error::Replay))
     ));
+    #[cfg(feature = "wireguard-traffic")]
     assert_eq!(INITIATOR_TRAFFIC.totals(), (ip_bytes, 0));
 
     let Encapsulated::Transport(wire) = responder
@@ -339,6 +352,7 @@ fn echo_round_trip_authenticates_sender_rejects_replay_and_obeys_live_revocation
         ),
         Err(Error::Policy)
     ));
+    #[cfg(feature = "wireguard-traffic")]
     assert_eq!(INITIATOR_TRAFFIC.totals(), (ip_bytes.saturating_mul(2), 0));
 }
 
@@ -476,6 +490,7 @@ fn relay_can_repair_a_returning_peers_cached_session_after_rebind() {
     ));
 }
 
+#[cfg(feature = "wireguard-traffic")]
 #[test]
 fn counts_standalone_tcp_acks_on_both_paths() {
     const ACK: [u8; 40] = [

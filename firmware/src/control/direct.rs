@@ -23,23 +23,23 @@ use tailtec_core::{
     virtual_ip::TunnelPort,
     wireguard::{
         EchoProbe, Encapsulated, EntropyError, EntropySource, Error, Ingress, MAX_DATAGRAM_BYTES,
-        Now, Peer, PollOutput, Source, echo_reply,
+        Now, PollOutput, Source, echo_reply,
     },
 };
 use zeroize::Zeroizing;
 
-use crate::{
-    identity::DeviceIdentity,
-    network_status::{Path, Route},
-    traffic,
-};
+#[cfg(not(feature = "headless-xiao"))]
+use crate::network_status::{Path, Route};
+use crate::{identity::DeviceIdentity, traffic};
 
 use super::{
-    derp,
+    Peer, derp,
     map::LiveMap,
     tunnel::{self, PublishNetwork, RouteContext},
 };
 
+#[cfg(feature = "xiao-psram-windows")]
+pub use standby::{BURST_BUFFER_BYTES, BURST_TX_SLOTS};
 pub use standby::{Standby, StandbyMetadata};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -150,6 +150,7 @@ pub(super) fn init_peer(
     map.with_snapshot(|map| Peer::init_in(peer, map, *identity.node_private_key(), peer_ip, now))
         .ok_or("direct map")?
         .map_err(|_| "direct peer")?;
+    #[cfg(not(feature = "headless-xiao"))]
     peer.as_mut()
         .ok_or("direct peer")?
         .track_traffic(&traffic::COUNTERS);
@@ -328,6 +329,7 @@ struct DirectProbe<'a> {
     transaction: [u8; TRANSACTION_BYTES],
     local_key: [u8; 32],
     target: Option<SocketAddrV4>,
+    #[cfg(not(feature = "headless-xiao"))]
     route: Route,
     entropy: HardwareEntropy,
 }
@@ -371,6 +373,7 @@ impl<'a> DirectProbe<'a> {
             transaction,
             local_key: identity.node_public_key(),
             target: None,
+            #[cfg(not(feature = "headless-xiao"))]
             route: Route::new(Path::Direct),
             entropy,
         })
@@ -550,6 +553,7 @@ impl<'a> DirectProbe<'a> {
                     .decapsulate(map, now, source, data, output, &mut self.entropy)
             })
             .ok_or("direct map")?;
+        #[cfg(not(feature = "headless-xiao"))]
         if matches!(
             opened,
             Ok(Ingress::Data(_) | Ingress::HandshakeComplete | Ingress::Keepalive)
@@ -637,9 +641,10 @@ impl<'a> DirectProbe<'a> {
         if reuse_session && matches!(output, Encapsulated::HandshakeInitiation(_)) {
             return Err("direct session changed");
         }
-        let (bytes, ip_len) = traffic::datagram(&output, packet.len());
-        self.send(socket, bytes, Some(remote)).await?;
-        traffic::COUNTERS.sent(ip_len);
+        let datagram = traffic::datagram(&output, packet.len());
+        self.send(socket, datagram.data, Some(remote)).await?;
+        #[cfg(not(feature = "headless-xiao"))]
+        datagram.sent();
         Ok(())
     }
 
@@ -655,6 +660,8 @@ impl<'a> DirectProbe<'a> {
                 continue;
             }
             let destination = IpEndpoint::new(IpAddress::Ipv4(*endpoint.ip()), endpoint.port());
+            #[cfg(feature = "xiao-forward-profile")]
+            let mut attempt = crate::forward_profile::UdpAttempt::default();
             let was_sent = poll_fn(|cx| {
                 // Readiness alone does not guarantee room for this datagram.
                 // Recheck the endpoint and policy on every enqueue attempt.
@@ -662,9 +669,10 @@ impl<'a> DirectProbe<'a> {
                     return Poll::Ready(Ok(false));
                 }
                 self.check_policy()?;
-                socket
-                    .poll_send_to(bytes, destination, cx)
-                    .map(|result| Ok(result.is_ok()))
+                let result = socket.poll_send_to(bytes, destination, cx);
+                #[cfg(feature = "xiao-forward-profile")]
+                attempt.observe(&result);
+                result.map(|result| Ok(result.is_ok()))
             })
             .await?;
             sent |= was_sent;

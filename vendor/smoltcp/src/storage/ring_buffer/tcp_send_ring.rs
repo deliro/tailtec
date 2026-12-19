@@ -90,6 +90,66 @@ impl<'a> TcpSendRing<'a> {
         Some(extension.bytes)
     }
 
+    /// True when the base can hold the remaining queue.
+    pub fn can_reclaim(&self) -> bool {
+        self.len() <= self.base.capacity()
+    }
+
+    /// Return the extension, moving its occupied bytes into the base if needed.
+    pub fn reclaim(&mut self) -> Option<&'a mut [u8]> {
+        if let Some(extension) = self.release() {
+            return Some(extension);
+        }
+        if !self.can_reclaim() {
+            return None;
+        }
+
+        let extension = self.extension.as_ref()?;
+        let base_len = self.base.capacity();
+        let read_at = self.base.read_at;
+        let prefix = base_len.saturating_sub(read_at);
+        let extra_start = read_at.saturating_sub(base_len);
+        let extra_len = (self.base.length - prefix).min(extension.bytes.len() - extra_start);
+        let suffix = self.base.length - prefix - extra_len;
+        let extra = &extension.bytes[extra_start..extra_start + extra_len];
+        let base = &mut self.base.storage[..];
+
+        self.base.read_at = match (prefix, suffix) {
+            (0, 0) => {
+                base[..extra_len].copy_from_slice(extra);
+                0
+            }
+            (_, 0) => {
+                let start = Self::wrap(extension.base_start, read_at, base_len);
+                Self::copy_to_ring(base, extension.base_start, extra);
+                start
+            }
+            (0, _) => {
+                let start = Self::wrap(extension.base_start, base_len - extra_len, base_len);
+                Self::copy_to_ring(base, start, extra);
+                start
+            }
+            (_, _) => {
+                // Removing the extension leaves the prefix and suffix adjacent
+                // in the base ring. Make them contiguous, then open a gap for
+                // the extension. This case requires an extension shorter than
+                // the base.
+                base.rotate_left(Self::wrap(extension.base_start, read_at, base_len));
+                base.copy_within(prefix..prefix + suffix, prefix + extra_len);
+                base[prefix..prefix + extra_len].copy_from_slice(extra);
+                0
+            }
+        };
+        self.extension.take().map(|extension| extension.bytes)
+    }
+
+    fn copy_to_ring(base: &mut [u8], start: usize, bytes: &[u8]) {
+        let (before, after) = base.split_at_mut(start);
+        let (first, rest) = bytes.split_at(bytes.len().min(after.len()));
+        after[..first.len()].copy_from_slice(first);
+        before[..rest.len()].copy_from_slice(rest);
+    }
+
     pub fn clear(&mut self) {
         self.base.clear();
     }

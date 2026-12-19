@@ -16,3 +16,6 @@ pub fn report(phase: &str) {
         sp,
     );
 }
+
+#[cfg(feature = "xiao-memory-diagnostics")]
+pub mod trials;

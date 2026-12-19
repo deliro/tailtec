@@ -14,17 +14,34 @@ use tailtec_core::{
     map_poll::LocalNetworkInfo,
     netmap::MapSnapshot,
     virtual_ip::{Error as QueueError, TunnelPort},
-    wireguard::{Encapsulated, Peer},
+    wireguard::Encapsulated,
 };
 
 use crate::{identity::DeviceIdentity, socks5::Activity};
 
 use super::{
-    derp,
+    Peer, derp,
     direct::{self, HardwareEntropy, clock},
     map::LiveMap,
     noise::publish_local_network,
 };
+
+#[cfg(feature = "xiao-route-scratch")]
+type RouteScratch = allocator_api2::vec::Vec<u8, esp_alloc::InternalMemory>;
+
+/// One datagram buffer owned by the active route future. The route's existing
+/// error handling can retry after an allocation failure.
+#[cfg(feature = "xiao-route-scratch")]
+pub(super) fn allocate_scratch() -> Result<RouteScratch, &'static str> {
+    use tailtec_core::wireguard::MAX_DATAGRAM_BYTES;
+
+    let mut buffer = RouteScratch::new_in(esp_alloc::InternalMemory);
+    buffer
+        .try_reserve_exact(MAX_DATAGRAM_BYTES)
+        .map_err(|_| "TCP tunnel wire memory")?;
+    buffer.resize(MAX_DATAGRAM_BYTES, 0);
+    Ok(buffer)
+}
 
 #[derive(Clone, Copy)]
 pub enum Mode {

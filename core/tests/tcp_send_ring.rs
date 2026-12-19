@@ -1,6 +1,7 @@
 // Exercise the vendored TCP send ring without changing its public API.
 #![allow(
     clippy::disallowed_macros,
+    clippy::indexing_slicing,
     clippy::unwrap_used,
     reason = "Fixture uses direct assertions and fixed valid indices."
 )]
@@ -177,4 +178,92 @@ fn matches_fifo_across_partial_producer_and_ack_boundaries() {
             assert_eq!(offset, expected.len());
         }
     }
+}
+
+#[test]
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "The exhaustive fixture bounds capacities and indices to small positive values."
+)]
+fn reclaims_every_small_queue_layout_and_preserves_retransmit_offsets() {
+    let data: Vec<_> = (0..100_u8).collect();
+    for base_len in 1..=9 {
+        for extra_len in 1..=10 {
+            let capacity = base_len + extra_len;
+            for base_start in 0..base_len {
+                for head in 0..capacity {
+                    for len in 0..=capacity {
+                        let mut base = vec![0; base_len];
+                        let mut extra = vec![0; extra_len];
+                        let address = extra.as_mut_ptr();
+                        let mut ring = TcpSendRing::new(RingBuffer::new(base.as_mut_slice()));
+                        assert_eq!(ring.enqueue_slice(&data[..=base_start]), base_start + 1);
+                        ring.dequeue_allocated(base_start);
+                        assert!(ring.extend(&mut Some(extra.as_mut_slice())));
+
+                        // Keep the first byte live while building the queue to
+                        // preserve the physical base rotation on extension.
+                        let initial_end = (head + len).clamp(1, capacity);
+                        assert_eq!(
+                            ring.enqueue_slice(&data[base_start + 1..base_start + initial_end]),
+                            initial_end - 1
+                        );
+                        ring.dequeue_allocated(if len == 0 { initial_end } else { head });
+                        let wrapped = (head + len).saturating_sub(capacity);
+                        assert_eq!(
+                            ring.enqueue_slice(&data[base_start + capacity..][..wrapped]),
+                            wrapped
+                        );
+                        let expected = &data[base_start + head..][..len];
+                        assert_queue(&ring, expected);
+                        assert_eq!(
+                            ring.can_release(),
+                            (head..head + len).all(|offset| offset % capacity < base_len)
+                        );
+                        assert_eq!(ring.can_reclaim(), len <= base_len);
+                        let excess = len.saturating_sub(base_len);
+                        if excess != 0 {
+                            assert!(ring.reclaim().is_none());
+                            assert_eq!(ring.capacity(), capacity);
+                            assert_queue(&ring, expected);
+                            ring.dequeue_allocated(excess);
+                        }
+                        let expected = &expected[excess..];
+                        let returned = ring.reclaim().unwrap();
+                        assert_eq!(returned.as_mut_ptr(), address);
+                        returned.fill(0xff);
+                        assert!(ring.reclaim().is_none());
+                        assert_eq!(ring.capacity(), base_len);
+                        assert_queue(&ring, expected);
+                        let acknowledged = expected.len() / 2;
+                        ring.dequeue_allocated(acknowledged);
+                        let mut next = expected[acknowledged..].to_vec();
+                        let new = &data[50..][..base_len - next.len()];
+                        assert_eq!(ring.enqueue_slice(new), new.len());
+                        next.extend_from_slice(new);
+                        assert_queue(&ring, &next);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "Read spans are bounded by the fixture's small queue capacity."
+)]
+fn assert_queue(ring: &TcpSendRing<'_>, expected: &[u8]) {
+    assert_eq!(ring.len(), expected.len());
+    for start in 0..=expected.len() {
+        let mut offset = start;
+        // A retransmission may start at any offset and span a backing boundary.
+        while offset < expected.len() {
+            let chunk = ring.get_allocated(offset, 3);
+            assert_ne!(chunk, []);
+            assert_eq!(chunk, &expected[offset..][..chunk.len()]);
+            offset += chunk.len();
+        }
+    }
+    assert_eq!(ring.get_allocated(expected.len(), 3), []);
 }

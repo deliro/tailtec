@@ -1,6 +1,6 @@
 use core::net::Ipv4Addr;
 
-use super::{Now, Peer};
+use super::{ChaChaImpl, Now, PeerWithBackend};
 use crate::netmap::MapSnapshot;
 
 const BODY_LEN: usize = 16;
@@ -15,7 +15,7 @@ pub struct EchoProbe {
 impl EchoProbe {
     /// Construct an echo request with caller-provided unpredictable correlation data.
     #[must_use]
-    pub fn new(peer: &Peer, token: [u8; BODY_LEN]) -> Self {
+    pub fn new<B: ChaChaImpl>(peer: &PeerWithBackend<B>, token: [u8; BODY_LEN]) -> Self {
         let source = peer.local_ip();
         let destination = peer.peer_ip();
         let [s1, s2, s3, s4] = source.octets();
@@ -60,7 +60,12 @@ impl EchoProbe {
 
     /// Check that this probe's response is admissible under the current inbound policy.
     #[must_use]
-    pub fn permitted(&self, map: &MapSnapshot, peer: &Peer, now: Now) -> bool {
+    pub fn permitted<B: ChaChaImpl>(
+        &self,
+        map: &MapSnapshot,
+        peer: &PeerWithBackend<B>,
+        now: Now,
+    ) -> bool {
         let mut reply = [0; ECHO_LEN];
         echo_reply(&self.packet, &mut reply).is_some_and(|packet| {
             map.authorize_inbound_ipv4(peer.key(), packet, now.unix_secs)
@@ -95,9 +100,7 @@ pub fn echo_reply<'a>(packet: &[u8], out: &'a mut [u8]) -> Option<&'a [u8]> {
 }
 
 fn echo_parts(packet: &[u8], kind: u8) -> Option<(&[u8], &[u8])> {
-    if crate::ipv4_packet(packet)? != packet {
-        return None;
-    }
+    let packet = crate::unpadded_ipv4_packet(packet)?;
     let (header, body) = packet.split_at_checked(20)?;
     let [0x45, _, _, _, _, _, fragment_high, 0, _, 1, ..] = header else {
         return None;

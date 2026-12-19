@@ -37,6 +37,12 @@ pub fn ipv4_packet(plaintext: &[u8]) -> Option<&[u8]> {
     plaintext.get(..total)
 }
 
+// ipv4_packet returns a prefix of bytes, so matching lengths guarantee
+// that the declared IPv4 packet occupies the entire input.
+fn unpadded_ipv4_packet(bytes: &[u8]) -> Option<&[u8]> {
+    ipv4_packet(bytes).filter(|packet| packet.len() == bytes.len())
+}
+
 #[cfg(test)]
 #[allow(clippy::disallowed_macros, clippy::indexing_slicing)]
 mod tests {
@@ -48,6 +54,8 @@ mod tests {
         packet[0] = 0x46;
         packet[3] = 28;
         assert_eq!(ipv4_packet(&packet), Some(&packet[..28]));
+        assert!(unpadded_ipv4_packet(&packet).is_none());
+        assert_eq!(unpadded_ipv4_packet(&packet[..28]), Some(&packet[..28]));
     }
 
     #[test]

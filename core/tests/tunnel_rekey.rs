@@ -20,10 +20,18 @@ macro_rules! println {
 #[path = "../../firmware/src/control/map.rs"]
 mod map;
 #[path = "../../firmware/src/network_status.rs"]
+#[allow(
+    unexpected_cfgs,
+    reason = "The shared module tests the Heltec path in this host crate."
+)]
 mod network_status;
 #[path = "../../firmware/src/socks5.rs"]
 mod socks5;
 #[path = "../../firmware/src/control/tunnel.rs"]
+#[allow(
+    unexpected_cfgs,
+    reason = "The shared module has firmware-only feature declarations."
+)]
 #[allow(
     clippy::redundant_pub_crate,
     reason = "The included firmware module normally lives one level below the test module."
@@ -36,3 +44,4 @@ mod scenario;
 mod standins;
 
 use standins::{control, derp, direct, identity, noise};
+use tailtec_core::wireguard::Peer;

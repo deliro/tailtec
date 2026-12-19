@@ -1298,6 +1298,17 @@ impl<'a> Socket<'a> {
         self.tx_buffer.release()
     }
 
+    /// True when all outstanding TX bytes fit in the base ring.
+    pub fn can_reclaim_send_buffer(&self) -> bool {
+        self.tx_buffer.can_reclaim()
+    }
+
+    /// Return extra storage once the TX queue fits in the base ring, moving
+    /// outstanding bytes as needed. Their TCP sequence numbers are preserved.
+    pub fn reclaim_send_buffer(&mut self) -> Option<&'a mut [u8]> {
+        self.tx_buffer.reclaim()
+    }
+
     /// Extract the extension while removing this socket, discarding its TX queue.
     pub fn discard_send_buffer(&mut self) -> Option<&'a mut [u8]> {
         self.tx_buffer.clear();
@@ -2444,6 +2455,11 @@ impl<'a> Socket<'a> {
             }
             _ => false,
         }
+    }
+
+    #[cfg(feature = "tailtec-egress-candidates")]
+    pub(crate) const fn has_egress_peer(&self) -> bool {
+        self.tuple.is_some()
     }
 
     pub(crate) fn dispatch<F, E>(&mut self, cx: &mut Context, emit: F) -> Result<(), E>

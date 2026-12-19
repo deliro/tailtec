@@ -6,31 +6,13 @@ use portable_atomic_enum::atomic_enum;
 
 use super::event::WifiEvent;
 
-/// Wi-Fi interface for station state.
-#[atomic_enum]
-#[derive(PartialEq, Debug, Clone, Copy, Hash)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
-#[non_exhaustive]
-pub(crate) enum WifiStationState {
-    /// Start initiated.
-    Starting,
-    /// Station started.
-    Started,
-    /// Connect initiated.
-    Connecting,
-    /// Station connected.
-    Connected,
-    /// Disconnect initiated.
-    Disconnecting,
-    /// Station disconnected.
-    Disconnected,
-    /// Stop initiated.
-    Stopping,
-    /// Station stopped
-    Stopped,
-    /// Uninitialized state.
-    Uninitialized,
-}
+#[path = "station_event.rs"]
+mod station_event;
+
+station_event::declare_station_state!(
+    #[atomic_enum]
+    #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+);
 
 /// Wi-Fi interface for access point state.
 #[atomic_enum]
@@ -48,18 +30,6 @@ pub(crate) enum WifiAccessPointState {
     Stopped,
     /// Uninitialized state.
     Uninitialized,
-}
-
-impl From<WifiEvent> for WifiStationState {
-    fn from(event: WifiEvent) -> WifiStationState {
-        match event {
-            WifiEvent::StationStart => WifiStationState::Started,
-            WifiEvent::StationConnected => WifiStationState::Connected,
-            WifiEvent::StationDisconnected => WifiStationState::Disconnected,
-            WifiEvent::StationStop => WifiStationState::Stopped,
-            _ => WifiStationState::Uninitialized,
-        }
-    }
 }
 
 impl From<WifiEvent> for WifiAccessPointState {
@@ -93,7 +63,19 @@ pub(crate) fn update_state(event: WifiEvent) {
         | WifiEvent::StationDisconnected
         | WifiEvent::StationStart
         | WifiEvent::StationStop => {
-            STATION_STATE.store(WifiStationState::from(event), Ordering::Relaxed)
+            // The station owner verifies association/cancellation against the driver.
+            // A Stop event only confirms an operation that is still stopping.
+            use WifiStationState as S;
+            let current = station_state();
+            let next = current.after_event(event);
+            if let Some(next) = next
+                && !transition_station_state(current, next)
+                && event == WifiEvent::StationDisconnected
+            {
+                // The owner may have validated the association while this
+                // callback was deciding how to deliver the disconnect.
+                let _ = transition_station_state(S::VerifiedAssociation, S::CheckingLink);
+            }
         }
 
         WifiEvent::AccessPointStart | WifiEvent::AccessPointStop => {
@@ -110,6 +92,12 @@ pub(crate) fn set_access_point_state(state: WifiAccessPointState) {
 
 pub(crate) fn set_station_state(state: WifiStationState) {
     STATION_STATE.store(state, Ordering::Relaxed)
+}
+
+pub(crate) fn transition_station_state(from: WifiStationState, to: WifiStationState) -> bool {
+    STATION_STATE
+        .compare_exchange(from, to, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
 }
 
 pub(crate) fn locked<R>(f: impl FnOnce() -> R) -> R {

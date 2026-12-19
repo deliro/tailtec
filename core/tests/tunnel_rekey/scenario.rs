@@ -437,18 +437,19 @@ async fn scenario(mode: tunnel::Mode) {
 }
 
 async fn verify_standby_geometry(config: tunnel::Config<'_>, peer: &Peer) {
-    use crate::direct::standby::{Standby, StandbyMetadata};
+    use crate::direct::standby::{BURST_BUFFER_BYTES, BURST_TX_SLOTS, Standby, StandbyMetadata};
 
-    let mut route_buffer = [0; 6400];
+    let mut route_buffer = vec![0; BURST_BUFFER_BYTES];
     let cases = [
         (5247, None),
         (5248, Some((8, 2624, 2, 2624))),
-        (route_buffer.len(), Some((8, 3776, 2, 2624))),
+        (6400, Some((8, 3776, 2, 2624))),
+        (BURST_BUFFER_BYTES, Some((8, 10496, 6, 7872))),
     ];
     for (size, expected) in cases {
-        let mut metadata = StandbyMetadata::new();
+        let mut metadata = StandbyMetadata::<BURST_TX_SLOTS>::new();
         let buffer = route_buffer.get_mut(..size).unwrap();
-        let actual = Standby::open(config.outer, &mut metadata, buffer, config, peer)
+        let actual = Standby::open(config.outer, metadata.buffers(), buffer, config, peer)
             .await
             .map(|standby| standby.socket_capacities());
         assert_eq!(actual, expected, "standby route buffer with {size} bytes");
@@ -503,7 +504,12 @@ fn two_real_tcp_lanes_recover_after_authenticated_wireguard_rekey() {
 
 #[test]
 fn standby_drops_oversized_or_wrong_endpoint_and_replies_once_to_discovery() {
-    run(standby_receives_once_and_replies_after_releasing_rx());
+    for (buffer_size, accepted) in [(6400, 2), (crate::direct::standby::BURST_BUFFER_BYTES, 6)] {
+        run(standby_receives_once_and_replies_after_releasing_rx(
+            buffer_size,
+            accepted,
+        ));
+    }
 }
 
 #[derive(Default)]
@@ -591,8 +597,12 @@ fn udp_packet(source: SocketAddrV4, target: SocketAddrV4, payload: &[u8]) -> Vec
     packet
 }
 
-async fn standby_receives_once_and_replies_after_releasing_rx() {
-    use crate::direct::standby::{Standby, StandbyMetadata};
+#[allow(
+    clippy::too_many_lines,
+    reason = "The fixture checks queue capacity, packet validation and discovery replies on one socket."
+)]
+async fn standby_receives_once_and_replies_after_releasing_rx(buffer_size: usize, accepted: usize) {
+    use crate::direct::standby::{BURST_TX_SLOTS, Standby, StandbyMetadata};
 
     let wire = TestDatagrams::default();
     let mut resources = StackResources::<3>::new();
@@ -632,9 +642,9 @@ async fn standby_receives_once_and_replies_after_releasing_rx() {
     let mut peer = Peer::new(&server_map, [1; 32], CLIENT, direct::clock(time.0, time.1)).unwrap();
     let mut link = VirtualIp::new();
     let (_, mut packets) = link.split(|_, _| true);
-    let mut route = [0; 6400];
-    let mut metadata = StandbyMetadata::new();
-    let mut standby = Standby::open(outer, &mut metadata, &mut route, settings, &peer)
+    let mut route = vec![0; buffer_size];
+    let mut metadata = StandbyMetadata::<BURST_TX_SLOTS>::new();
+    let mut standby = Standby::open(outer, metadata.buffers(), &mut route, settings, &peer)
         .await
         .unwrap();
     let target = standby.local;
@@ -650,6 +660,31 @@ async fn standby_receives_once_and_replies_after_releasing_rx() {
         .unwrap()
         .copy_from_slice(&ping);
     let mut scratch = [0; MAX_DATAGRAM_BYTES];
+
+    // One station poll can deliver six full-size datagrams before this
+    // consumer runs. Exercise the real socket instead of its reported limits.
+    let payload = [0; MAX_DATAGRAM_BYTES];
+    for _ in 0..6 {
+        wire.inbound
+            .borrow_mut()
+            .push_back(udp_packet(source, target, &payload));
+    }
+    assert!(runner.as_mut().poll(&mut context).is_pending());
+    for _ in 0..accepted {
+        assert!(pin!(standby.wait_receive()).poll(&mut context).is_ready());
+        standby
+            .receive(
+                settings,
+                &mut peer,
+                &from_server,
+                &mut packets,
+                &mut scratch,
+            )
+            .await
+            .unwrap();
+    }
+    assert!(pin!(standby.wait_receive()).poll(&mut context).is_pending());
+
     for (endpoint, payload, expect_reply) in [
         (source, oversized.as_slice(), false),
         (wrong_source, ping.as_slice(), false),

@@ -76,8 +76,7 @@ impl MapSnapshot {
         service_port: u16,
         unix_seconds: u64,
     ) -> bool {
-        crate::ipv4_packet(packet)
-            .filter(|trimmed| *trimmed == packet)
+        crate::unpadded_ipv4_packet(packet)
             .and_then(Packet::parse)
             .is_some_and(|parsed| {
                 parsed.protocol == 6

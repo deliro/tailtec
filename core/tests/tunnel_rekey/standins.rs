@@ -21,7 +21,7 @@ pub mod direct {
     use embassy_time::Instant;
     use tailtec_core::{
         virtual_ip::TunnelPort,
-        wireguard::{EntropyError, EntropySource, Now},
+        wireguard::{EntropyError, EntropySource, Now, Peer},
     };
 
     use crate::{map::LiveMap, tunnel};

@@ -242,14 +242,27 @@ impl<'a> TcpSocket<'a> {
     /// Return the extension if the remaining TX queue resides in the base ring.
     #[must_use]
     pub fn release_send_buffer(&mut self) -> bool {
+        self.return_send_buffer(tcp::Socket::release_send_buffer)
+    }
+
+    /// Return the extension if the TX queue fits in the base ring, moving
+    /// outstanding bytes as needed.
+    #[must_use]
+    pub fn reclaim_send_buffer(&mut self) -> bool {
+        self.return_send_buffer(tcp::Socket::reclaim_send_buffer)
+    }
+
+    fn return_send_buffer(
+        &mut self,
+        release: impl FnOnce(&mut tcp::Socket<'static>) -> Option<&'static mut [u8]>,
+    ) -> bool {
         let Some(recycle) = self.recycle_send_buffer else {
             return false;
         };
-        let storage = self.io.stack.with_mut(|i| {
-            i.sockets
-                .get_mut::<tcp::Socket>(self.io.handle)
-                .release_send_buffer()
-        });
+        let storage = self
+            .io
+            .stack
+            .with_mut(|i| release(i.sockets.get_mut::<tcp::Socket>(self.io.handle)));
         if let Some(storage) = storage {
             self.recycle_send_buffer = None;
             recycle(storage);
@@ -261,10 +274,22 @@ impl<'a> TcpSocket<'a> {
 
     /// Wait for acknowledgements to release the extra storage, or for the send half to close.
     pub fn wait_send_buffer_releasable(&self) -> impl Future<Output = ()> + '_ {
+        self.wait_send_buffer(tcp::Socket::can_release_send_buffer)
+    }
+
+    /// Wait until the TX queue fits in the base ring, or the send half closes.
+    pub fn wait_send_buffer_reclaimable(&self) -> impl Future<Output = ()> + '_ {
+        self.wait_send_buffer(tcp::Socket::can_reclaim_send_buffer)
+    }
+
+    fn wait_send_buffer(
+        &self,
+        ready: impl Fn(&tcp::Socket<'static>) -> bool + 'static,
+    ) -> impl Future<Output = ()> + '_ {
         poll_fn(move |cx| {
             self.io.stack.with_mut(|i| {
                 let socket = i.sockets.get_mut::<tcp::Socket>(self.io.handle);
-                if socket.can_release_send_buffer() || !socket.may_send() {
+                if ready(socket) || !socket.may_send() {
                     Poll::Ready(())
                 } else {
                     socket.register_send_waker(cx.waker());
@@ -622,15 +647,52 @@ pub struct TcpSpliceSession<'s, 'a, 'b> {
     right: &'s mut TcpSocket<'b>,
 }
 
+/// Whether one socket returned an extension during a splice handoff.
+#[cfg(all(feature = "tcp", feature = "proto-ipv4"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SendBufferReturn {
+    /// The socket detached and recycled an extension.
+    Returned,
+    /// The socket did not return an extension.
+    NoReturn,
+}
+
+/// Extension returns for the two sockets passed to the splice.
+#[cfg(all(feature = "tcp", feature = "proto-ipv4"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TcpSpliceSendBufferReturns {
+    /// Result for the socket on which the splice was requested.
+    pub left: SendBufferReturn,
+    /// Result for the other socket.
+    pub right: SendBufferReturn,
+}
+
 #[cfg(all(feature = "tcp", feature = "proto-ipv4"))]
 impl TcpSpliceSession<'_, '_, '_> {
     /// Release the left and right TX extensions after taking over both sockets.
     #[must_use]
     pub fn release_send_buffers(&mut self) -> (bool, bool) {
+        let returned = self.release_send_buffers_by_side();
         (
-            self.left.release_send_buffer(),
-            self.right.release_send_buffer(),
+            returned.left == SendBufferReturn::Returned,
+            returned.right == SendBufferReturn::Returned,
         )
+    }
+
+    /// Release both TX extensions and report each socket's return by side.
+    #[must_use]
+    pub fn release_send_buffers_by_side(&mut self) -> TcpSpliceSendBufferReturns {
+        let release = |socket: &mut TcpSocket<'_>| {
+            if socket.release_send_buffer() {
+                SendBufferReturn::Returned
+            } else {
+                SendBufferReturn::NoReturn
+            }
+        };
+        TcpSpliceSendBufferReturns {
+            left: release(self.left),
+            right: release(self.right),
+        }
     }
 
     /// Wait until the splice is closed or revoked.

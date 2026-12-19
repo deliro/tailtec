@@ -64,6 +64,11 @@ impl Meta {
         }
     }
 
+    #[cfg(feature = "tailtec-egress-candidates")]
+    pub(crate) const fn neighbor_ready(&self) -> bool {
+        matches!(self.neighbor_state, NeighborState::Active)
+    }
+
     pub(crate) fn egress_permitted<F>(&mut self, timestamp: Instant, has_neighbor: F) -> bool
     where
         F: Fn(IpAddress) -> bool,

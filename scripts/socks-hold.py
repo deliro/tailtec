@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import hashlib
 from ipaddress import IPv4Address
 import json
+import socket
 import struct
 import time
 
@@ -41,8 +42,20 @@ def pattern(flow, direction, size):
     return hashlib.shake_256(f"tailtec-hold-v1/{direction}/{flow}".encode()).digest(size)
 
 
-async def socks_connect(proxy, lan, port, *, observe=None):
-    reader, writer = await asyncio.open_connection(*proxy)
+async def socks_connect(proxy, lan, port, *, observe=None, receive_buffer=None):
+    if receive_buffer is None:
+        reader, writer = await asyncio.open_connection(*proxy)
+    else:
+        # Set the receive window before SYN and before asyncio starts reading.
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.setblocking(False)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, receive_buffer)
+            await asyncio.get_running_loop().sock_connect(sock, proxy)
+            reader, writer = await asyncio.open_connection(sock=sock, limit=4096)
+        except BaseException:
+            sock.close()
+            raise
     try:
         if observe is not None:
             observe("socks_method", writer)

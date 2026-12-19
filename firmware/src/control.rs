@@ -17,6 +17,11 @@ use zeroize::Zeroize;
 
 use crate::identity::DeviceIdentity;
 
+#[cfg(feature = "xiao-wg-dual")]
+type Peer = tailtec_core::wireguard::PeerWithBackend<crate::wg_dual::Dual>;
+#[cfg(not(feature = "xiao-wg-dual"))]
+use tailtec_core::wireguard::Peer;
+
 pub fn backend_log_id(identity: &DeviceIdentity) -> [u8; 32] {
     let mut log_id = Sha256::new();
     log_id.update(b"tailtec/backend-log-id/v1");

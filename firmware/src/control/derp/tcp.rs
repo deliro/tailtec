@@ -9,11 +9,13 @@ use embassy_sync::{
 };
 use embassy_time::{Duration, Instant, Timer};
 use embedded_io_async::{ErrorType, Read, Write};
+#[cfg(not(feature = "xiao-route-scratch"))]
+use tailtec_core::wireguard::MAX_DATAGRAM_BYTES;
 use tailtec_core::{
     derp::{Header, Kind, Received},
     disco::is_discovery,
     virtual_ip::{TransmitPacket, TunnelPort},
-    wireguard::{EntropySource, Error, Ingress, MAX_DATAGRAM_BYTES, PollOutput},
+    wireguard::{EntropySource, Error, Ingress, PollOutput},
 };
 
 use crate::{control::direct::Standby, network_status::Path, traffic};
@@ -341,7 +343,10 @@ impl RelayProbe<'_> {
     ) -> Result<(), &'static str> {
         let began = Instant::now();
         let mut last_tick = began;
+        #[cfg(feature = "xiao-route-scratch")]
+        let mut wire = tunnel::allocate_scratch()?;
         let (transaction, mut ready) = self.prepare_forward(writer, config).await?;
+        #[cfg(not(feature = "xiao-route-scratch"))]
         let mut wire = [0; MAX_DATAGRAM_BYTES];
         let mut priority = Priority::Udp;
         loop {
@@ -471,7 +476,10 @@ impl RelayProbe<'_> {
         let (Some(udp), Some(activity)) = (udp, config.activity) else {
             return Err(STANDBY_RECONNECT);
         };
+        #[cfg(not(feature = "xiao-route-scratch"))]
         let mut wire = [0; MAX_DATAGRAM_BYTES];
+        #[cfg(feature = "xiao-route-scratch")]
+        let mut wire = tunnel::allocate_scratch()?;
         let mut next_tick = Instant::now();
         let mut priority = Priority::Udp;
         loop {
@@ -500,13 +508,16 @@ impl RelayProbe<'_> {
                         .encode(self.peer, data, &mut wire)?
                         .map(|encoded| traffic::datagram(&encoded, data.len()));
                     drop(packet);
-                    if let Some((data, ip_len)) = encoded
-                        && udp.send(config, self.peer, &self.disco, data).await
+                    if let Some(datagram) = encoded
+                        && udp
+                            .send(config, self.peer, &self.disco, datagram.data)
+                            .await
                     {
                         if self.route.switch(Path::Direct) {
                             esp_println::println!("TAILTEC TCP TUNNEL DIRECT REACQUIRED");
                         }
-                        traffic::COUNTERS.sent(ip_len);
+                        #[cfg(not(feature = "headless-xiao"))]
+                        datagram.sent();
                     }
                     continue;
                 }
@@ -631,10 +642,10 @@ impl RelayProbe<'_> {
         writer: &mut queued_tx::Writer<'_>,
         config: tunnel::Config<'_>,
         udp: Option<&Standby<'_>>,
-        datagram: (&[u8], usize),
+        datagram: traffic::Datagram<&[u8]>,
         fault: &RelayFault,
     ) {
-        let (data, ip_len) = datagram;
+        let data = datagram.data;
         let direct = if let Some(udp) = udp {
             udp.send(config, self.peer, &self.disco, data).await
         } else {
@@ -644,7 +655,8 @@ impl RelayProbe<'_> {
             if self.route.switch(Path::Direct) {
                 esp_println::println!("TAILTEC TCP TUNNEL DIRECT REACQUIRED");
             }
-            traffic::COUNTERS.sent(ip_len);
+            #[cfg(not(feature = "headless-xiao"))]
+            datagram.sent();
             return;
         }
         if fault.error.get().is_some() || writer.is_full() {
@@ -652,7 +664,8 @@ impl RelayProbe<'_> {
             // and preserve UDP ingress while the independent relay writer drains.
             return;
         }
-        writer.note_traffic(ip_len);
+        #[cfg(not(feature = "headless-xiao"))]
+        writer.note_traffic(datagram.ip_len);
         if let Err(error) = self.send(writer, data).await {
             writer.discard_unfinished();
             fault.record(error);
@@ -719,7 +732,7 @@ impl RelayProbe<'_> {
         let action = self.transport_timer(config, wire)?;
         match action {
             PollOutput::Send(data, _) => {
-                self.send_service(writer, config, udp, (data, 0), fault)
+                self.send_service(writer, config, udp, traffic::Datagram::new(data, 0), fault)
                     .await;
                 Ok(())
             }
