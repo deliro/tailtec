@@ -68,6 +68,13 @@ pub struct ProfileReceipt<'a> {
 }
 
 impl ProfileReceipt<'_> {
+    /// Once the pending reply can reach the caller, cancellation is an outcome.
+    #[must_use]
+    pub const fn responding(mut self) -> Self {
+        self.next = ProfileState::Failed;
+        self
+    }
+
     pub fn finish(mut self, outcome: ProfileOutcome) {
         self.next = match outcome {
             ProfileOutcome::Saved => ProfileState::Saved,

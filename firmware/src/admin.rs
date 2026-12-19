@@ -98,6 +98,16 @@ impl Prepared {
         }
     }
 
+    fn begin_reply(self) -> Self {
+        match self {
+            Self::Wifi(ProfileRequest { profile, receipt }) => Self::Wifi(ProfileRequest {
+                profile,
+                receipt: receipt.responding(),
+            }),
+            other => other,
+        }
+    }
+
     fn reply(&self) -> heapless::String<REPLY_BYTES> {
         let mut reply = heapless::String::new();
         match self {
@@ -191,7 +201,7 @@ impl UsbInput {
                     } else {
                         Self::Discard
                     };
-                    let request = Prepared::new(result);
+                    let request = Prepared::new(result).begin_reply();
                     esp_println::print!("{}", request.reply());
                     match request {
                         Prepared::Reboot => {
@@ -283,7 +293,7 @@ async fn handle(config: Config<'_>, socket: &mut TcpSocket<'_>, verifier: &Token
     if owner_key(config, remote) != Some(key) {
         return;
     }
-    let request = Prepared::new(result);
+    let request = Prepared::new(result).begin_reply();
     let reply = request.reply();
     let delivered = with_timeout(WRITE_DEADLINE, async {
         socket.write_all(reply.as_bytes()).await?;

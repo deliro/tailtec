@@ -31,6 +31,39 @@ fn cancels_and_reuses_profile_reservations() -> Result<(), &'static str> {
 }
 
 #[test]
+fn cancelled_profile_reply_reports_failure_and_allows_retry() -> Result<(), &'static str> {
+    let profile = ProfileGate::new();
+    profile
+        .reserve()
+        .ok_or("previous reservation")?
+        .finish(ProfileOutcome::Saved);
+    let mut context = Context::from_waker(Waker::noop());
+    {
+        let mut reply = pin!(async {
+            let _receipt = profile.reserve().ok_or("reply reservation")?.responding();
+            pending::<Result<(), &'static str>>().await
+        });
+        if !reply.as_mut().poll(&mut context).is_pending()
+            || profile.state() != ProfileState::Pending
+            || profile.reserve().is_some()
+        {
+            return Err("reply lost its reservation");
+        }
+    }
+    if profile.state() != ProfileState::Failed {
+        return Err("cancelled reply failed to replace the saved outcome");
+    }
+    profile
+        .reserve()
+        .ok_or("retry after reply cancellation")?
+        .responding()
+        .finish(ProfileOutcome::Saved);
+    (profile.state() == ProfileState::Saved)
+        .then_some(())
+        .ok_or("retry did not publish the saved outcome")
+}
+
+#[test]
 fn racing_profile_reservations_keep_one_owner_and_replace_outcomes() -> Result<(), &'static str> {
     let profile = ProfileGate::new();
     let barrier = Barrier::new(2);
