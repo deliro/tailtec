@@ -12,6 +12,7 @@ Wi-Fi-профиль с телефона. OLED показывает состоя
 - [Сборка, установка по USB и настройка](docs/development.md)
 - [Проверка SOCKS5 под непрерывной нагрузкой](docs/socks-saturation.md)
 - [Локальный предпросмотр OLED и портала](scripts/ui-preview/README.md)
+- [Обновление, восстановление и физическая защита XIAO](docs/adr/0002-xiao-boot-and-recovery.md)
 - [Глоссарий](GLOSSARY.md)
 
 ## Прошивка по USB
