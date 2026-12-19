@@ -215,6 +215,8 @@ enum WatchEnd {
 struct Autonomous {
     at: Instant,
     backoff: retry::ControlBackoff,
+    // Reserve wake storage before the control stream starts using the heap.
+    overlay_poll: RunnerPoll,
     clock: Option<(u64, Instant)>,
     discovery: Option<Discovery>,
     prefer_tls: bool,
@@ -226,6 +228,7 @@ impl Autonomous {
         Self {
             at: Instant::now(),
             backoff: retry::ControlBackoff::default(),
+            overlay_poll: RunnerPoll::new(),
             clock: None,
             discovery: None,
             prefer_tls: false,
@@ -415,7 +418,8 @@ pub async fn check(
         mac,
         services,
     ));
-    let runner_poll = RunnerPoll::new();
+    let mut runner_poll = RunnerPoll::new();
+    let runner_poll = runner_poll.lease();
     join3(
         poll_fn(|cx| {
             runner_poll.defer();
@@ -1668,7 +1672,13 @@ async fn watch_map(
     ));
     let discovery = autonomous.discovery.as_ref().filter(|_| automatic);
     let mut peer = pin!(probe_peer(
-        stack, identity, services, mode, request, discovery
+        stack,
+        identity,
+        services,
+        mode,
+        request,
+        discovery,
+        &mut autonomous.overlay_poll,
     ));
     let result = select4(
         wait_station_down(stack),
@@ -1836,6 +1846,7 @@ async fn probe_peer(
     mode: WatchMode,
     request: WatchRequest,
     discovery: Option<&Discovery>,
+    overlay_poll: &mut RunnerPoll,
 ) -> Result<(), &'static str> {
     let live = &services.map;
     let WatchRequest {
@@ -1906,7 +1917,9 @@ async fn probe_peer(
             discovery,
             splice: services.splice,
         };
-        let result = crate::tunnel_bench::probe(stack, identity, live, clock, peer, bench).await;
+        let result =
+            crate::tunnel_bench::probe(stack, identity, live, clock, peer, bench, overlay_poll)
+                .await;
         if !matches!(mode, WatchMode::Autonomous) {
             return result;
         }

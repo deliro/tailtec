@@ -11,7 +11,7 @@ mod net_runner;
 
 use core::{
     cell::Cell,
-    future::Future,
+    future::{Future, poll_fn},
     net::Ipv4Addr,
     pin::pin,
     task::{Context, Poll, Waker},
@@ -110,7 +110,8 @@ fn idle_listener_does_not_reschedule_itself_but_incoming_packets_wake_it() {
     let wake_count = Arc::new(Wakes::default());
     let waker = Waker::from(Arc::clone(&wake_count));
     let mut context = Context::from_waker(&waker);
-    let runner_poll = net_runner::RunnerPoll::new();
+    let mut runner_poll = net_runner::RunnerPoll::new();
+    let runner_poll = runner_poll.lease();
 
     for _ in 0..2 {
         runner_poll.defer();
@@ -120,6 +121,26 @@ fn idle_listener_does_not_reschedule_itself_but_incoming_packets_wake_it() {
     let idle_wakes = wake_count.0.swap(0, Ordering::Relaxed);
     tunnel.try_receive(&PEER, &packet(1)).unwrap();
     assert_eq!((idle_wakes, wake_count.0.load(Ordering::Relaxed)), (0, 1));
+}
+
+#[test]
+fn a_reused_runner_defers_wakes_between_leases() {
+    let mut runner_poll = net_runner::RunnerPoll::new();
+    for _ in 0..2 {
+        let parent = Arc::new(Wakes::default());
+        let parent_waker = Waker::from(Arc::clone(&parent));
+        let runner_waker = {
+            let lease = runner_poll.lease();
+            let runner = pin!(poll_fn(|cx| Poll::Ready(cx.waker().clone())));
+            let Poll::Ready(waker) = lease.poll(runner, &parent_waker) else {
+                panic!("expected the runner waker");
+            };
+            waker.wake_by_ref();
+            waker
+        };
+        runner_waker.wake();
+        assert_eq!(parent.0.load(Ordering::Relaxed), 1);
+    }
 }
 
 #[test]

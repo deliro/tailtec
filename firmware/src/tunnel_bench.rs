@@ -83,6 +83,7 @@ pub async fn probe(
     time: (u64, Instant),
     peer: Ipv4Addr,
     bench: Bench<'_>,
+    overlay_poll: &mut RunnerPoll,
 ) -> Result<(), &'static str> {
     let (local, port) = choose_target(live, time, peer, bench.service, bench.port)?;
     let autonomous = matches!(bench.service, Service::Socks(SocksMode::Autonomous));
@@ -181,7 +182,7 @@ pub async fn probe(
         let tunnel = pin!(tunnel::serve(config, packets));
         let runner = pin!(runner.run());
         let service = pin!(service);
-        drive_service(tunnel, runner, service, &finish, bench.path).await
+        drive_service(tunnel, runner, service, &finish, bench.path, overlay_poll).await
     };
     crate::memory::report("tunnel-end");
     report_metrics(link.stats());
@@ -289,9 +290,10 @@ async fn drive_service(
     mut service: Pin<&mut impl Future<Output = Result<Outcome, &'static str>>>,
     finish: &Signal<NoopRawMutex, ()>,
     path: tunnel::Mode,
+    runner_poll: &mut RunnerPoll,
 ) -> Result<Outcome, &'static str> {
     let mut completed = None;
-    let runner_poll = RunnerPoll::new();
+    let runner_poll = runner_poll.lease();
     poll_fn(|cx| {
         runner_poll.defer();
         if let Poll::Ready(result) = profile_poll!(TUNNEL, {

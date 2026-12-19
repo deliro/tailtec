@@ -40,22 +40,30 @@ impl RunnerPoll {
         Self { state, waker }
     }
 
+    pub const fn lease(&mut self) -> RunnerPollLease<'_> {
+        RunnerPollLease(self)
+    }
+}
+
+pub struct RunnerPollLease<'a>(&'a mut RunnerPoll);
+
+impl RunnerPollLease<'_> {
     // Embassy sockets wake their runner even when a socket operation returns
     // Pending. Defer those wakes until the runner is polled later in this turn
     // so they do not schedule another poll of the same sockets.
     pub fn defer(&self) {
-        self.state.deferred.store(true, Relaxed);
+        self.0.state.deferred.store(true, Relaxed);
     }
 
     #[inline(never)]
     pub fn poll<F: Future>(&self, runner: Pin<&mut F>, parent: &Waker) -> Poll<F::Output> {
-        self.state.parent.register(parent);
-        self.state.deferred.store(false, Relaxed);
-        runner.poll(&mut Context::from_waker(&self.waker))
+        self.0.state.parent.register(parent);
+        self.0.state.deferred.store(false, Relaxed);
+        runner.poll(&mut Context::from_waker(&self.0.waker))
     }
 }
 
-impl Drop for RunnerPoll {
+impl Drop for RunnerPollLease<'_> {
     fn drop(&mut self) {
         self.defer();
     }
