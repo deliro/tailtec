@@ -15,6 +15,8 @@ macro_rules! profile_poll {
     }};
 }
 
+#[cfg(feature = "headless-xiao")]
+mod admin;
 mod clock_sync;
 mod control;
 #[cfg(not(feature = "headless-xiao"))]
@@ -38,6 +40,8 @@ mod portal;
 mod psram_capacity;
 #[cfg(feature = "xiao-psram-windows")]
 mod psram_windows;
+#[cfg(feature = "headless-xiao")]
+mod reboot;
 mod serial;
 mod socks5;
 mod storage;
@@ -155,6 +159,8 @@ async fn main(spawner: embassy_executor::Spawner) {
     memory::trials::initialize_stack();
     let peripherals =
         esp_hal::init(esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::max()));
+    #[cfg(feature = "headless-xiao")]
+    let boot = reboot::Boot::capture();
     let mut watchdog = Rtc::new(peripherals.RTC_TIMER).rwdt;
     // The station task normally yields during network waits. Allow time for
     // synchronous radio initialization, flash erases and cryptographic checks.
@@ -174,6 +180,7 @@ async fn main(spawner: embassy_executor::Spawner) {
         && flash_timing::optimize(&mut flash);
     #[cfg(feature = "xiao-psram-windows")]
     psram_windows::initialize(
+        boot,
         peripherals.PSRAM,
         &mut flash,
         flash_optimized,
@@ -205,7 +212,7 @@ async fn main(spawner: embassy_executor::Spawner) {
     };
     #[cfg(all(feature = "xiao-wifi-cpu1", not(feature = "xiao-wg-dual")))]
     let flash = {
-        wifi_cpu1::start(peripherals.CPU_CTRL, peripherals.FROM_CPU_INTR1);
+        wifi_cpu1::start(peripherals.CPU_CTRL, peripherals.FROM_CPU_INTR1, boot);
         flash.multicore_auto_park()
     };
     esp_println::println!("TAILTEC BOOT");
@@ -224,16 +231,31 @@ async fn main(spawner: embassy_executor::Spawner) {
         esp_println::println!("TAILTEC RESET WATCHDOG");
     }
     #[cfg(feature = "headless-xiao")]
+    if matches!(boot, reboot::Boot::Planned) {
+        esp_println::println!("TAILTEC RESET PLANNED");
+    }
+    #[cfg(feature = "headless-xiao")]
     {
         esp_println::println!("Tailtec XIAO ESP32-S3: boot");
         let services = Services::new();
-        let rx = Some(serial::UsbRx::new(peripherals.USB_DEVICE));
+        let usb = serial::UsbRx::new(peripherals.USB_DEVICE);
+        #[cfg(feature = "xiao-legacy-diagnostics")]
+        let rx = Some(usb);
+        #[cfg(not(feature = "xiao-legacy-diagnostics"))]
+        let rx = {
+            if let Ok(task) = serial::run_admin(usb) {
+                spawner.spawn(task);
+            }
+            None
+        };
         let mut network = pin!(wifi::check(
             peripherals.WIFI,
             flash,
             rx,
             &services,
-            watchdog
+            watchdog,
+            #[cfg(feature = "xiao-wifi-cpu1")]
+            boot,
         ));
         poll_fn(|cx| wifi::poll_watch(network.as_mut(), cx)).await;
     }
@@ -289,5 +311,7 @@ fn panic(info: &PanicInfo<'_>) -> ! {
         esp_println::println!("TAILTEC BOARD PANIC {} {}", file, location.line());
     }
     esp_println::println!("Tailtec: panic");
+    #[cfg(feature = "headless-xiao")]
+    reboot::discard_request();
     esp_hal::system::software_reset()
 }

@@ -8,6 +8,7 @@ import unittest
 
 SSID = "TAILTEC_WIFI_SSID"
 PASSWORD = "TAILTEC_WIFI_PASSWORD"
+ADMIN_DIGEST = "TAILTEC_ADMIN_TOKEN_SHA256"
 BUILD_SCRIPT = Path(__file__).resolve().parents[1] / "firmware" / "build.rs"
 SUFFIXES = ("", "_2", "_3", "_4")
 
@@ -43,8 +44,12 @@ class HeadlessXiaoBuildTest(unittest.TestCase):
             '}\n'
         )
 
-    def build(self, ssid, password, *, optional=None, headless=True):
+    def build(self, ssid, password, *, optional=None, headless=True, admin_digest=None):
         env = os.environ.copy()
+        if admin_digest is None:
+            env.pop(ADMIN_DIGEST, None)
+        else:
+            env[ADMIN_DIGEST] = admin_digest
         profiles = {"": (ssid, password)} | (optional or {})
         for suffix in SUFFIXES:
             profile = profiles.get(suffix, (None, None))
@@ -96,6 +101,16 @@ class HeadlessXiaoBuildTest(unittest.TestCase):
         full = {"_2": ("v" * 10, "w" * 10), "_3": third, "_4": ("x" * 10, "y" * 10)}
         for optional in ({"_3": third}, full, full | {"_4": ("x" * 10, "z" * 10)}, {}):
             self.assertEqual(self.build("s", "p" * 8, optional=optional).returncode, 0)
+
+    def test_admin_digest_is_optional_and_validated_without_echo(self):
+        for digest in (None, "0123456789abcdef" * 4):
+            self.assertEqual(self.build("s", "p" * 8, admin_digest=digest).returncode, 0)
+        self.assertEqual(self.build(None, None, admin_digest="0123456789abcdef" * 4).returncode, 0)
+        for digest in ("invalid-digest", "g" * 64):
+            result = self.build("s", "p" * 8, admin_digest=digest)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(ADMIN_DIGEST, result.stderr)
+            self.assertNotIn(digest, result.stderr)
 
     def test_partial_optional_profiles_report_the_missing_variable(self):
         ssid = "u" * 12

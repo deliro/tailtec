@@ -56,12 +56,12 @@ use crate::storage::{Profile, Profiles, Storage};
 use crate::{
     Services, clock_sync, control, dhcp, http, identity,
     net_runner::RunnerPoll,
-    portal,
+    network_status, portal,
     serial::Serial,
     tunnel_bench::{SOCKS_PORT, SocksMode},
 };
 #[cfg(not(feature = "headless-xiao"))]
-use crate::{Status, Ui, network_status};
+use crate::{Status, Ui};
 
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY_DELAY: Duration = Duration::from_secs(5);
@@ -168,6 +168,8 @@ enum RecoveryCheck {
 enum Command {
     Setup,
     Profile,
+    #[cfg(feature = "headless-xiao")]
+    AdminProfile,
     SelectSaved,
     Recover,
     Control(ControlProbe),
@@ -361,6 +363,7 @@ pub async fn check(
     mut rx: Serial<'_>,
     services: &Services,
     watchdog: Rwdt,
+    #[cfg(feature = "xiao-wifi-cpu1")] boot: crate::reboot::Boot,
 ) {
     let config = ControllerConfig::default()
         // Cap vendor-owned frames at one full tunnel TCP receive burst.
@@ -368,7 +371,7 @@ pub async fn check(
         .with_rx_queue_size(crate::control::direct::WIFI_RX_QUEUE)
         .with_tx_queue_size(16);
     #[cfg(feature = "xiao-wifi-cpu1")]
-    let config = crate::wifi_cpu1::configure(config);
+    let config = crate::wifi_cpu1::configure(config, boot);
     let Ok(mut radio) = WifiController::new(device, config) else {
         esp_println::println!("TAILTEC ERROR BOOT radio");
         #[cfg(not(feature = "headless-xiao"))]
@@ -430,11 +433,7 @@ pub async fn check(
             runner_poll.defer();
             poll_watch(station.as_mut(), cx)
         }),
-        watch_station(
-            #[cfg(not(feature = "headless-xiao"))]
-            stack,
-            watchdog,
-        ),
+        watch_station(stack, watchdog),
         poll_fn(|cx| profile_poll!(STATION, runner_poll.poll(runner.as_mut(), cx.waker()))),
     )
     .await;
@@ -480,13 +479,9 @@ impl Driver for BudgetedStation {
     }
 }
 
-async fn watch_station(
-    #[cfg(not(feature = "headless-xiao"))] stack: Stack<'_>,
-    mut watchdog: Rwdt,
-) -> ! {
+async fn watch_station(stack: Stack<'_>, mut watchdog: Rwdt) -> ! {
     loop {
         // Sample both the radio link and DHCP even while a command owns the station.
-        #[cfg(not(feature = "headless-xiao"))]
         network_status::set_wifi_ready(stack.is_link_up() && stack.is_config_up());
         // A blocked station poll or failed Wi-Fi initialization leaves the hardware armed.
         watchdog.feed();
@@ -949,6 +944,27 @@ async fn dispatch_command(
             }
             return CommandOutcome::ProfileAttempt(next);
         }
+        #[cfg(feature = "headless-xiao")]
+        Command::AdminProfile => {
+            use crate::admin::ProfileRequest;
+            use tailtec_core::admin::ProfileOutcome;
+
+            let Some(ProfileRequest { profile, receipt }) = crate::admin::take_profile() else {
+                return CommandOutcome::State(state);
+            };
+            services.map.stop(false);
+            let result = check_and_save(radio, stack, storage, profile).await;
+            receipt.finish(if result.is_ok() {
+                ProfileOutcome::Saved
+            } else {
+                ProfileOutcome::Failed
+            });
+            let next = save_profile_result(result, profiles, state, services);
+            if matches!(next, State::Idle) {
+                let _ = disconnect(radio).await;
+            }
+            return CommandOutcome::ProfileAttempt(next);
+        }
         Command::SelectSaved => {
             return select_saved_network(radio, stack, rx, profiles.as_ref(), state, services)
                 .await;
@@ -1091,12 +1107,11 @@ fn resume(profiles: Option<&Profiles>) -> State {
 }
 
 #[cfg(feature = "headless-xiao")]
-fn read_input<'rx, 'port>(
-    rx: &'rx mut Serial<'port>,
-    state: State,
-    _: &Services,
-) -> impl Future<Output = Command> + use<'rx, 'port> {
-    read_command(rx, state)
+async fn read_input(rx: &mut Serial<'_>, state: State, _: &Services) -> Command {
+    match select(crate::admin::wait_profile(), read_command(rx, state)).await {
+        Either::First(()) => Command::AdminProfile,
+        Either::Second(command) => command,
+    }
 }
 
 #[cfg(not(feature = "headless-xiao"))]
@@ -1242,6 +1257,9 @@ async fn read_usb_setup_profile(rx: &mut Serial<'_>, has_profiles: &Cell<bool>) 
                 }
             }
             Command::Control(_) | Command::Setup | Command::WatchMap(_) | Command::StopMap => (),
+            // Admin requests are received by the station supervisor, not the legacy USB reader.
+            #[cfg(feature = "headless-xiao")]
+            Command::AdminProfile => (),
         }
     }
 }
@@ -1394,62 +1412,57 @@ async fn read_command(rx: &mut Serial<'_>, state: State) -> Command {
         return pending().await;
     };
     loop {
-        let mut byte = [0];
-        // A disconnection or retry timer can win the select without consuming UART data.
-        match rx.read_async(&mut byte).await {
+        #[cfg(feature = "headless-xiao")]
+        let byte = rx.command_byte().await;
+        #[cfg(not(feature = "headless-xiao"))]
+        let byte = {
+            let mut input = [0];
+            match rx.read_async(&mut input).await {
+                Ok(1) => {
+                    let [byte] = input;
+                    byte
+                }
+                Ok(_) => continue,
+                Err(_) => {
+                    Timer::after_millis(20).await;
+                    continue;
+                }
+            }
+        };
+        match byte {
             #[cfg(feature = "xiao-forward-profile")]
-            Ok(1) if byte == *b"p" => crate::forward_profile::report(),
+            b'p' => crate::forward_profile::report(),
             #[cfg(all(feature = "xiao-wg-dual", not(feature = "xiao-forward-profile")))]
-            Ok(1) if byte == *b"p" => crate::wg_dual::report(),
+            b'p' => crate::wg_dual::report(),
             #[cfg(feature = "xiao-wifi-rx-stats")]
-            Ok(1) if byte == *b"m" => report_radio_rx(),
+            b'm' => report_radio_rx(),
             #[cfg(feature = "xiao-memory-diagnostics")]
-            Ok(1) if byte == *b"L" => crate::memory::trials::report_usb(),
+            b'L' => crate::memory::trials::report_usb(),
             #[cfg(feature = "headless-xiao")]
-            Ok(1) if byte == *b"T" => return Command::Setup,
-            Ok(1) if byte == *b"?" => return Command::Profile,
-            Ok(1) if byte == *b"S" => return Command::SelectSaved,
-            Ok(1) if !matches!(state, State::Reconnecting(_)) && byte == *b"R" => {
+            b'T' => return Command::Setup,
+            b'?' => return Command::Profile,
+            b'S' => return Command::SelectSaved,
+            b'R' if !matches!(state, State::Reconnecting(_)) => {
                 return Command::Recover;
             }
-            Ok(1) if byte == *b"X" => return Command::StopMap,
-            Ok(1)
-                if matches!(
-                    byte,
-                    [b'W'
-                        | b'D'
-                        | b'P'
-                        | b'F'
-                        | b'U'
-                        | b'E'
-                        | b'H'
-                        | b'I'
-                        | b'J'
-                        | b'Y'
-                        | b'Z'
-                        | b'Q'
-                        | b'V'
-                        | b'A'
-                        | b'B']
-                ) =>
-            {
+            b'X' => return Command::StopMap,
+            b'W' | b'D' | b'P' | b'F' | b'U' | b'E' | b'H' | b'I' | b'J' | b'Y' | b'Z' | b'Q'
+            | b'V' | b'A' | b'B' => {
                 let mode = match byte {
-                    [b'W'] => WatchMode::Map,
-                    [b'D'] => WatchMode::Direct,
-                    [b'P'] => WatchMode::Derp,
-                    [b'F'] => WatchMode::Paths,
-                    [b'U'] => WatchMode::UdpRx,
-                    [b'E'] => WatchMode::TcpDirect(false),
-                    [b'H'] => WatchMode::TcpDerp(false),
-                    [b'I'] => WatchMode::TcpDirect(true),
-                    [b'J'] => WatchMode::TcpDerp(true),
-                    [b'Y'] => WatchMode::Socks(control::tunnel::Mode::Direct, SocksMode::Standard),
-                    [b'Q'] => WatchMode::Socks(control::tunnel::Mode::Direct, SocksMode::Negative),
-                    [b'V'] => WatchMode::Socks(control::tunnel::Mode::Derp, SocksMode::Negative),
-                    [b'A'] => {
-                        WatchMode::Socks(control::tunnel::Mode::Direct, SocksMode::Concurrent)
-                    }
-                    [b'B'] => WatchMode::Socks(control::tunnel::Mode::Derp, SocksMode::Concurrent),
+                    b'W' => WatchMode::Map,
+                    b'D' => WatchMode::Direct,
+                    b'P' => WatchMode::Derp,
+                    b'F' => WatchMode::Paths,
+                    b'U' => WatchMode::UdpRx,
+                    b'E' => WatchMode::TcpDirect(false),
+                    b'H' => WatchMode::TcpDerp(false),
+                    b'I' => WatchMode::TcpDirect(true),
+                    b'J' => WatchMode::TcpDerp(true),
+                    b'Y' => WatchMode::Socks(control::tunnel::Mode::Direct, SocksMode::Standard),
+                    b'Q' => WatchMode::Socks(control::tunnel::Mode::Direct, SocksMode::Negative),
+                    b'V' => WatchMode::Socks(control::tunnel::Mode::Derp, SocksMode::Negative),
+                    b'A' => WatchMode::Socks(control::tunnel::Mode::Direct, SocksMode::Concurrent),
+                    b'B' => WatchMode::Socks(control::tunnel::Mode::Derp, SocksMode::Concurrent),
                     _ => WatchMode::Socks(control::tunnel::Mode::Derp, SocksMode::Standard),
                 };
                 if matches!(state, State::Connected(_)) {
@@ -1457,11 +1470,11 @@ async fn read_command(rx: &mut Serial<'_>, state: State) -> Command {
                 }
                 esp_println::println!("TAILTEC ERROR {} Wi-Fi", mode.label());
             }
-            Ok(1) if matches!(byte, [b'K' | b'N' | b'G' | b'M']) => {
+            b'K' | b'N' | b'G' | b'M' => {
                 let probe = match byte {
-                    [b'K'] => ControlProbe::Key,
-                    [b'N'] => ControlProbe::Noise,
-                    [b'G'] => ControlProbe::Register,
+                    b'K' => ControlProbe::Key,
+                    b'N' => ControlProbe::Noise,
+                    b'G' => ControlProbe::Register,
                     _ => ControlProbe::Map,
                 };
                 if matches!(state, State::Connected(_)) {
@@ -1470,8 +1483,7 @@ async fn read_command(rx: &mut Serial<'_>, state: State) -> Command {
                 // Do not cancel the in-progress connection attempt.
                 esp_println::println!("TAILTEC ERROR {} Wi-Fi", probe.label());
             }
-            Ok(_) => (),
-            Err(_) => Timer::after_millis(20).await,
+            _ => (),
         }
     }
 }

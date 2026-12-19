@@ -39,7 +39,7 @@ const NETWORK_TIMEOUT: Duration = Duration::from_secs(30);
 const TLS_READ_BYTES: usize = MAX_TLS_RECORD.saturating_add(TLS_HEADER);
 const SOCKS_RX_BYTES: usize = crate::socks5::SHARED_ARENA_BYTES;
 const FALLBACK_SOCKS_RX_BYTES: usize = 16 * 1024;
-const ROUTE_BUFFER_BYTES: usize = 6400;
+pub const ROUTE_BUFFER_BYTES: usize = 6400;
 
 type BufferSlot<const N: usize> = Mutex<CriticalSectionRawMutex, [u8; N]>;
 type BufferGuard<const N: usize> = MutexGuard<'static, CriticalSectionRawMutex, [u8; N]>;
@@ -50,6 +50,7 @@ static TLS_READ_POOL: [BufferSlot<TLS_READ_BYTES>; 2] =
 static SHARED_BUFFER: BufferSlot<SOCKS_RX_BYTES> = Mutex::new([0; SOCKS_RX_BYTES]);
 // A service started on Direct can use this for ten compact SOCKS TX windows.
 // A service started on DERP keeps its original windows even after UDP returns.
+#[cfg(not(feature = "headless-xiao"))]
 static ROUTE_BUFFER: BufferSlot<ROUTE_BUFFER_BYTES> = Mutex::new([0; ROUTE_BUFFER_BYTES]);
 
 pub enum RecordBuffer {
@@ -57,15 +58,48 @@ pub enum RecordBuffer {
     Shared(BufferGuard<SOCKS_RX_BYTES>),
 }
 
+#[cfg(not(feature = "headless-xiao"))]
 pub struct RouteBuffer(BufferGuard<ROUTE_BUFFER_BYTES>);
 
+#[cfg(feature = "headless-xiao")]
+pub enum RouteBuffer {
+    #[cfg(feature = "xiao-psram-windows")]
+    External(crate::psram_windows::DirectRouteLease),
+    Internal(allocator_api2::vec::Vec<u8, esp_alloc::InternalMemory>),
+}
+
 impl RouteBuffer {
+    #[cfg(not(feature = "headless-xiao"))]
     pub fn lease() -> Option<Self> {
         ROUTE_BUFFER.try_lock().ok().map(Self)
     }
 
+    #[cfg(feature = "headless-xiao")]
+    #[inline(never)]
+    pub fn lease() -> Option<Self> {
+        #[cfg(feature = "xiao-psram-windows")]
+        if let Some(window) = crate::psram_windows::direct_route_window() {
+            return Some(Self::External(window));
+        }
+        // This extra direct-path window is optional on the SRAM fallback.
+        // Other SOCKS lanes use their original guaranteed windows.
+        let mut window = allocator_api2::vec::Vec::new_in(esp_alloc::InternalMemory);
+        window.try_reserve_exact(ROUTE_BUFFER_BYTES).ok()?;
+        window.resize(ROUTE_BUFFER_BYTES, 0);
+        Some(Self::Internal(window))
+    }
+
     pub fn bytes(&mut self) -> &mut [u8] {
-        self.0.as_mut_slice()
+        #[cfg(not(feature = "headless-xiao"))]
+        {
+            self.0.as_mut_slice()
+        }
+        #[cfg(feature = "headless-xiao")]
+        match self {
+            #[cfg(feature = "xiao-psram-windows")]
+            Self::External(window) => window.bytes(),
+            Self::Internal(window) => window.as_mut_slice(),
+        }
     }
 }
 

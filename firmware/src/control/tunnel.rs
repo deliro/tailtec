@@ -43,6 +43,15 @@ pub(super) fn allocate_scratch() -> Result<RouteScratch, &'static str> {
     Ok(buffer)
 }
 
+pub const fn admin_port(activity: Option<&Activity>) -> Option<u16> {
+    #[cfg(feature = "headless-xiao")]
+    if activity.is_some() && crate::admin::enabled() {
+        return Some(tailtec_core::admin::PORT);
+    }
+    let _ = activity;
+    None
+}
+
 #[derive(Clone, Copy)]
 pub enum Mode {
     Direct,
@@ -242,10 +251,13 @@ impl Config<'_> {
         plaintext: &[u8],
     ) -> Result<(), &'static str> {
         self.check(peer)?;
-        // Only the benchmark TCP listener sees tunnel input. The WireGuard
-        // decoder has already validated this IPv4 header and its ACL.
+        // The WireGuard decoder checked the IPv4 header and ACL. Overlay
+        // ingress checks ownership and policy for the selected destination.
+        let destination = plaintext.get(22..24);
         if plaintext.get(9) != Some(&6)
-            || plaintext.get(22..24) != Some(self.service_port.to_be_bytes().as_slice())
+            || (destination != Some(self.service_port.to_be_bytes().as_slice())
+                && admin_port(self.activity)
+                    .is_none_or(|port| destination != Some(port.to_be_bytes().as_slice())))
         {
             return Ok(());
         }
@@ -274,14 +286,29 @@ impl Config<'_> {
                 if !peer.is_current(map, now) {
                     return Err("TCP tunnel peer");
                 }
-                if !self.permits(map, peer.key(), now.unix_secs)
-                    || !map.authorize_reply_ipv4(
-                        peer.key(),
-                        plaintext,
-                        self.service_port,
-                        now.unix_secs,
-                    )
-                {
+                let source = plaintext.get(20..22);
+                let permitted = if source == Some(self.service_port.to_be_bytes().as_slice()) {
+                    self.permits(map, peer.key(), now.unix_secs)
+                        && map.authorize_reply_ipv4(
+                            peer.key(),
+                            plaintext,
+                            self.service_port,
+                            now.unix_secs,
+                        )
+                } else {
+                    admin_port(self.activity).is_some_and(|port| {
+                        source == Some(port.to_be_bytes().as_slice())
+                            && map.permits_owner_tcp(
+                                peer.key(),
+                                self.selected(),
+                                self.local_ip,
+                                port,
+                                now.unix_secs,
+                            )
+                            && map.authorize_reply_ipv4(peer.key(), plaintext, port, now.unix_secs)
+                    })
+                };
+                if !permitted {
                     return Ok(None);
                 }
                 match peer.encapsulate(map, now, plaintext, wire, &mut HardwareEntropy) {

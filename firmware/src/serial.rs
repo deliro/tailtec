@@ -17,13 +17,19 @@ use esp_hal::{
 };
 
 #[cfg(feature = "headless-xiao")]
-pub struct UsbRx<'a>(UsbSerialJtagRx<'a, Async>);
+pub struct UsbRx<'a> {
+    port: UsbSerialJtagRx<'a, Async>,
+    admin: crate::admin::UsbInput,
+}
 
 #[cfg(feature = "headless-xiao")]
 impl<'a> UsbRx<'a> {
     pub fn new(device: USB_DEVICE<'a>) -> Self {
         let (rx, _) = UsbSerialJtag::new(device).into_async().split();
-        Self(rx)
+        Self {
+            port: rx,
+            admin: crate::admin::UsbInput::default(),
+        }
     }
 
     #[allow(
@@ -34,18 +40,54 @@ impl<'a> UsbRx<'a> {
         Ok(if data.is_empty() {
             0
         } else {
-            self.0.drain_rx_fifo(data)
+            self.port.drain_rx_fifo(data)
         })
     }
 
-    pub async fn read_async(&mut self, data: &mut [u8]) -> Result<usize, Infallible> {
-        self.0.read(data).await
+    pub async fn command_byte(&mut self) -> u8 {
+        loop {
+            let mut input = [0];
+            let bytes = if let Some(deadline) = self.admin.deadline() {
+                if embassy_time::Instant::now() >= deadline {
+                    self.admin.expire();
+                    continue;
+                }
+                let Ok(bytes) =
+                    embassy_time::with_deadline(deadline, self.port.read(&mut input)).await
+                else {
+                    self.admin.expire();
+                    continue;
+                };
+                bytes
+            } else {
+                self.port.read(&mut input).await
+            };
+            match bytes {
+                Ok(1) => {
+                    let [byte] = input;
+                    if let Some(legacy) = self.admin.byte(byte)
+                        && cfg!(feature = "xiao-legacy-diagnostics")
+                    {
+                        return legacy;
+                    }
+                }
+                Ok(_) => (),
+            }
+            // A host sending continuously must leave time for the proxy.
+            embassy_futures::yield_now().await;
+        }
     }
 
     pub async fn read_exact_async(
         &mut self,
         data: &mut [u8],
     ) -> Result<(), ReadExactError<Infallible>> {
-        self.0.read_exact(data).await
+        self.port.read_exact(data).await
     }
+}
+
+#[cfg(all(feature = "headless-xiao", not(feature = "xiao-legacy-diagnostics")))]
+#[embassy_executor::task]
+pub async fn run_admin(mut rx: UsbRx<'static>) {
+    let _ = rx.command_byte().await;
 }

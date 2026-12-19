@@ -37,6 +37,10 @@ const PRIMARY_OVERLAY_TX_BYTES: usize = 24 * 1024;
 const CONCURRENT_PHYSICAL_BYTES: usize = 7 * 1024;
 const CONCURRENT_OVERLAY_BYTES: usize = 9 * 1024;
 const PEER_IDLE: Duration = Duration::from_secs(20);
+#[cfg(feature = "headless-xiao")]
+pub const ADMIN_SOCKETS: usize = crate::admin::enabled() as usize;
+#[cfg(not(feature = "headless-xiao"))]
+pub const ADMIN_SOCKETS: usize = 0;
 pub use tailtec_core::socks5::PORT as SOCKS_PORT;
 pub const SOCKS_PEER_IDLE: &str = "SOCKS peer idle";
 
@@ -102,26 +106,34 @@ pub async fn probe(
     let result = {
         let activity = autonomous.then(|| socks5::Activity::new(peer, bench.splice));
         let activity = activity.as_ref();
+        let admin_port = tunnel::admin_port(activity);
         let (device, packets) = link.split_with_receive_burst(receive_burst, |key, packet| {
             let now = clock(time.0, time.1).unix_secs;
             let peer = activity.map_or(peer, socks5::Activity::peer);
+            let destination = packet.get(22..24);
+            let service = if destination == Some(port.to_be_bytes().as_slice()) {
+                Some(port)
+            } else {
+                admin_port.filter(|port| destination == Some(port.to_be_bytes().as_slice()))
+            };
             let authorized = packet.get(9) == Some(&6)
                 && packet.get(12..16) == Some(peer.octets().as_slice())
-                && packet.get(22..24) == Some(port.to_be_bytes().as_slice())
-                && live
-                    .with_snapshot(|map| {
-                        (!autonomous || map.permits_owner_tcp(key, peer, local, port, now))
+                && service.is_some_and(|service| {
+                    live.with_snapshot(|map| {
+                        (!autonomous || map.permits_owner_tcp(key, peer, local, service, now))
                             && map.authorize_inbound_ipv4(key, packet, now).is_some()
                     })
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                });
             match (authorized, autonomous) {
                 (true, true) => Ingress::AcceptWithTcpRetry,
                 (true, false) => Ingress::Accept,
                 (false, _) => Ingress::Drop,
             }
         });
-        // DNS and the SOCKS TCP listeners share this stack.
-        let mut resources = StackResources::<{ 1 + SOCKS_CAPACITY as usize }>::new();
+        // DNS, the SOCKS listeners, and the optional XIAO admin socket share this stack.
+        let mut resources =
+            StackResources::<{ 1 + SOCKS_CAPACITY as usize + ADMIN_SOCKETS }>::new();
         let overlay_config = Config::ipv4_static(StaticConfigV4 {
             address: Ipv4Cidr::new(local, 32),
             // The stack emits raw IP and the tunnel independently permits only this peer.
@@ -271,6 +283,15 @@ async fn run_application(
                         spare_bytes,
                     ));
                     let lanes = poll_fn(|cx| poll_one(service.as_mut(), cx));
+                    #[cfg(feature = "headless-xiao")]
+                    let lanes = async {
+                        let mut admin = pin!(crate::admin::serve(config));
+                        let control = poll_fn(|cx| poll_one(admin.as_mut(), cx));
+                        match select(lanes, control).await {
+                            Either::First(result) => result,
+                            Either::Second(never) => match never {},
+                        }
+                    };
                     match select(lanes, rotate_idle_peer(config, bench.path)).await {
                         Either::First(result) => result?,
                         Either::Second(()) => return Err(SOCKS_PEER_IDLE),

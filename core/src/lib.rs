@@ -4,6 +4,7 @@ extern crate alloc;
 
 mod bounded_json;
 
+pub mod admin;
 pub mod control_key;
 pub mod derp;
 pub mod disco;

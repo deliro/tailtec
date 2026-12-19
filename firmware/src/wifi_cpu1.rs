@@ -2,20 +2,21 @@
 use allocator_api2::boxed::Box;
 #[cfg(not(feature = "xiao-wg-dual"))]
 use esp_alloc::InternalMemory;
+use esp_hal::system::{Cpu, is_running};
 #[cfg(not(feature = "xiao-wg-dual"))]
 use esp_hal::{
     peripherals::{CPU_CTRL, FROM_CPU_INTR1},
     system::Stack,
 };
-use esp_hal::{
-    rtc_cntl::SocResetReason,
-    system::{Cpu, is_running, reset_reason},
-};
 use esp_radio::wifi::{ControllerConfig, WifiTaskCpu};
 
 #[cfg(not(feature = "xiao-wg-dual"))]
-pub fn start(cpu: CPU_CTRL<'static>, interrupt: FROM_CPU_INTR1<'static>) {
-    if !clean_boot() {
+pub fn start(
+    cpu: CPU_CTRL<'static>,
+    interrupt: FROM_CPU_INTR1<'static>,
+    boot: crate::reboot::Boot,
+) {
+    if !boot.permits_performance() {
         return;
     }
     // The second core's main task sleeps after this closure returns. The native radio
@@ -26,9 +27,9 @@ pub fn start(cpu: CPU_CTRL<'static>, interrupt: FROM_CPU_INTR1<'static>) {
     esp_rtos::start_second_core(cpu, interrupt, Box::leak(stack), || ());
 }
 
-pub fn configure(config: ControllerConfig) -> ControllerConfig {
+pub fn configure(config: ControllerConfig, boot: crate::reboot::Boot) -> ControllerConfig {
     let app = Cpu::current();
-    let (affinity, task) = if clean_boot() && is_running(Cpu::AppCpu) {
+    let (affinity, task) = if boot.permits_performance() && is_running(Cpu::AppCpu) {
         (WifiTaskCpu::SecondCore, Cpu::AppCpu)
     } else {
         (WifiTaskCpu::InitializingCore, app)
@@ -39,14 +40,4 @@ pub fn configure(config: ControllerConfig) -> ControllerConfig {
         app as u32
     );
     config.with_wifi_task_cpu(affinity)
-}
-
-fn clean_boot() -> bool {
-    // A watchdog or panic gets a boot on the original radio core.
-    matches!(
-        reset_reason(),
-        Some(
-            SocResetReason::ChipPowerOn | SocResetReason::CoreUsbJtag | SocResetReason::CoreUsbUart
-        )
-    )
 }

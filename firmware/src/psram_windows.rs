@@ -5,7 +5,6 @@ use esp_hal::{
     efuse::{PSRAM_CAP, PSRAM_CAP_3, PSRAM_VENDOR, read_field_le},
     peripherals::{EXTMEM, MMU_TABLE, PSRAM},
     psram::{FlashFreq, Psram, PsramConfig, PsramMode, PsramSize, SpiRamFreq},
-    rtc_cntl::SocResetReason,
 };
 use esp_storage::FlashStorage;
 use heapless::Vec;
@@ -50,7 +49,9 @@ const BANK_BYTES: usize = 0;
 #[cfg(feature = "xiao-psram-adaptive")]
 const BANK_BYTES: usize = adaptive::BYTES;
 const SOCKS_BYTES: usize = LANES * LANE_BYTES;
-const USED_BYTES: usize = SOCKS_BYTES + BANK_BYTES + BURST_BUFFER_BYTES + CAPACITY_BYTES;
+const DIRECT_ROUTE_BYTES: usize = crate::control::ROUTE_BUFFER_BYTES;
+const USED_BYTES: usize =
+    SOCKS_BYTES + BANK_BYTES + BURST_BUFFER_BYTES + DIRECT_ROUTE_BYTES + CAPACITY_BYTES;
 const MMU_PAGE_BYTES: usize = 64 * 1024;
 const ARENA_BYTES: usize = if FULL_TEST {
     PSRAM_BYTES
@@ -162,10 +163,14 @@ impl Windows {
 
 static STANDBY: Mutex<CriticalSectionRawMutex, RefCell<Option<&'static mut [u8]>>> =
     Mutex::new(RefCell::new(None));
+mod direct_route;
+
+static DIRECT_ROUTE: direct_route::Window<'static> = direct_route::Window::new();
 static FREE: Mutex<CriticalSectionRawMutex, RefCell<Vec<Windows, LANES>>> =
     Mutex::new(RefCell::new(Vec::new()));
 
 pub fn initialize(
+    boot: crate::reboot::Boot,
     psram: PSRAM<'static>,
     flash: &mut FlashStorage<'_>,
     flash_optimized: bool,
@@ -174,15 +179,7 @@ pub fn initialize(
         crate::flash_timing::dio80::ReadMode,
     ),
 ) {
-    // The panic handler performs a software system reset. A watchdog or
-    // software reset gets a boot with the original internal TCP windows.
-    let clean_boot = matches!(
-        esp_hal::system::reset_reason(),
-        Some(
-            SocResetReason::ChipPowerOn | SocResetReason::CoreUsbJtag | SocResetReason::CoreUsbUart
-        )
-    );
-    if !clean_boot || !flash_optimized || !has_embedded_octal_psram() {
+    if !boot.permits_performance() || !flash_optimized || !has_embedded_octal_psram() {
         esp_println::println!("TAILTEC PSRAM WINDOWS SRAM boot or hardware");
         return;
     }
@@ -270,6 +267,9 @@ fn install_arena(arena: &'static mut [u8]) {
     let Some((standby, capacity)) = spare.split_at_mut_checked(BURST_BUFFER_BYTES) else {
         reboot_without_psram("standby buffer size");
     };
+    let Some((direct_route, capacity)) = capacity.split_at_mut_checked(DIRECT_ROUTE_BYTES) else {
+        reboot_without_psram("direct route buffer size");
+    };
     #[cfg(feature = "xiao-psram-cap32")]
     if crate::psram_capacity::initialize(capacity).is_none() {
         reboot_without_psram("capacity buffer size");
@@ -279,6 +279,9 @@ fn install_arena(arena: &'static mut [u8]) {
     STANDBY.lock(|slot| {
         *slot.borrow_mut() = Some(standby);
     });
+    if DIRECT_ROUTE.install(direct_route).is_none() {
+        reboot_without_psram("direct route already installed");
+    }
     FREE.lock(|pool| {
         let mut pool = pool.borrow_mut();
         let (lanes, _) = windows.as_chunks_mut::<LANE_BYTES>();
@@ -574,4 +577,10 @@ impl Drop for StandbyLease {
             *slot.borrow_mut() = Some(bytes);
         });
     }
+}
+
+pub type DirectRouteLease = direct_route::Lease<'static, 'static>;
+
+pub fn direct_route_window() -> Option<DirectRouteLease> {
+    DIRECT_ROUTE.take()
 }

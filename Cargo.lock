@@ -2656,6 +2656,7 @@ dependencies = [
  "httparse",
  "p256",
  "p384",
+ "portable-atomic",
  "rsa",
  "rtos-trace",
  "rustls-pki-types",

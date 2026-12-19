@@ -1,4 +1,3 @@
-#[cfg(not(feature = "headless-xiao"))]
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
@@ -8,7 +7,6 @@ pub const MAX_SOCKS_CAPACITY: usize = SOCKS_CAPACITY as usize;
 #[cfg(feature = "xiao-psram-cap32")]
 pub const MAX_SOCKS_CAPACITY: usize = crate::psram_capacity::CAPACITY;
 
-#[cfg(not(feature = "headless-xiao"))]
 static WIFI_READY: AtomicBool = AtomicBool::new(false);
 #[cfg(not(feature = "headless-xiao"))]
 static ACTIVE_PATH: AtomicU8 = AtomicU8::new(0);
@@ -31,7 +29,7 @@ pub struct Snapshot {
 
 #[cfg(not(feature = "headless-xiao"))]
 pub fn snapshot() -> Snapshot {
-    let wifi_ready = WIFI_READY.load(Relaxed);
+    let wifi_ready = wifi_ready();
     let path = match ACTIVE_PATH.load(Relaxed) {
         1 => Some(Path::Direct),
         2 => Some(Path::Derp),
@@ -45,11 +43,27 @@ pub fn snapshot() -> Snapshot {
     }
 }
 
+#[cfg(all(feature = "headless-xiao", feature = "xiao-psram-cap32"))]
+pub fn socks_limit() -> usize {
+    if !crate::psram_capacity::available() {
+        return usize::from(SOCKS_CAPACITY);
+    }
+    MAX_SOCKS_CAPACITY
+}
+
+#[cfg(all(feature = "headless-xiao", not(feature = "xiao-psram-cap32")))]
+pub const fn socks_limit() -> usize {
+    MAX_SOCKS_CAPACITY
+}
+
 pub fn socks_active() -> u8 {
     ACTIVE_SOCKS.load(Relaxed)
 }
 
-#[cfg(not(feature = "headless-xiao"))]
+pub fn wifi_ready() -> bool {
+    WIFI_READY.load(Relaxed)
+}
+
 pub fn set_wifi_ready(ready: bool) {
     WIFI_READY.store(ready, Relaxed);
 }

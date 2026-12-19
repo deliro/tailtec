@@ -15,6 +15,15 @@ fn main() -> Result<(), String> {
         return Ok(());
     }
 
+    let admin_token = "TAILTEC_ADMIN_TOKEN_SHA256";
+    println!("cargo::rerun-if-env-changed={admin_token}");
+    let digest = read_env(admin_token)?;
+    if let Some(digest) = &digest
+        && (digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return Err(format!("{admin_token} must contain 64 hexadecimal digits"));
+    }
+
     for suffix in ["", "_2", "_3", "_4"] {
         let ssid_name = format!("TAILTEC_WIFI_SSID{suffix}");
         let password_name = format!("TAILTEC_WIFI_PASSWORD{suffix}");
@@ -25,7 +34,7 @@ fn main() -> Result<(), String> {
         // belong in diagnostics and build directives.
         let ssid = read_env(&ssid_name)?;
         let password = read_env(&password_name)?;
-        if !suffix.is_empty() && ssid.is_none() && password.is_none() {
+        if (digest.is_some() || !suffix.is_empty()) && ssid.is_none() && password.is_none() {
             continue;
         }
         let ssid = ssid.ok_or_else(|| format!("Set {ssid_name} to a UTF-8 Wi-Fi name"))?;
