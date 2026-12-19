@@ -38,3 +38,7 @@ tailtec-login*.txt
 
 # Local repository index
 .codegraph/
+
+# Owner tokens and local device configuration
+/.tailtec-private/
+/xiao-token
