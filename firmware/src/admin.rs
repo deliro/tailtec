@@ -251,6 +251,8 @@ pub async fn serve(config: Config<'_>) -> Infallible {
         // Also bound the time a half-open TCP connection owns the listener.
         socket.set_timeout(Some(FRAME_DEADLINE));
         if socket.accept((config.local_ip, PORT)).await.is_ok() {
+            #[cfg(feature = "xiao-tcp-stage-diagnostics")]
+            crate::tcp_diagnostics::record(crate::tcp_diagnostics::Stage::AdminAccepted);
             handle(config, &mut socket, &verifier).await;
             socket.abort();
             let _ = with_timeout(CLOSE_DEADLINE, socket.flush()).await;

@@ -17,6 +17,8 @@ use tailtec_core::{
     wireguard::Encapsulated,
 };
 
+#[cfg(feature = "xiao-tcp-stage-diagnostics")]
+use crate::tcp_diagnostics::{Stage, record};
 use crate::{identity::DeviceIdentity, socks5::Activity};
 
 use super::{
@@ -264,6 +266,16 @@ impl Config<'_> {
         match packets.try_receive(peer.key(), plaintext) {
             Ok(()) => {
                 if let Some(activity) = self.activity {
+                    #[cfg(feature = "xiao-tcp-stage-diagnostics")]
+                    if plaintext.get(33).is_some_and(|flags| flags & 0x17 == 0x02) {
+                        record(
+                            if destination == Some(self.service_port.to_be_bytes().as_slice()) {
+                                Stage::SocksSynQueued
+                            } else {
+                                Stage::AdminSynQueued
+                            },
+                        );
+                    }
                     activity.packet();
                 }
                 Ok(())
@@ -312,7 +324,22 @@ impl Config<'_> {
                     return Ok(None);
                 }
                 match peer.encapsulate(map, now, plaintext, wire, &mut HardwareEntropy) {
-                    Ok(packet) => Ok(Some(packet)),
+                    Ok(packet) => {
+                        #[cfg(feature = "xiao-tcp-stage-diagnostics")]
+                        if self.activity.is_some()
+                            && matches!(packet, Encapsulated::Transport(_))
+                            && plaintext.get(33).is_some_and(|flags| flags & 0x17 == 0x12)
+                        {
+                            record(
+                                if source == Some(self.service_port.to_be_bytes().as_slice()) {
+                                    Stage::SocksSynAck
+                                } else {
+                                    Stage::AdminSynAck
+                                },
+                            );
+                        }
+                        Ok(Some(packet))
+                    }
                     // Treat the dropped packet as link loss while the peer rekeys.
                     Err(error) if error.awaiting_handshake() => Ok(None),
                     Err(_) => Err("TCP tunnel encode"),

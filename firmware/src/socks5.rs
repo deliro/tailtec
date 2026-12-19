@@ -259,6 +259,9 @@ impl Activity {
 
     pub fn select_peer(&self, peer: Ipv4Addr) {
         if self.peer.replace(peer) != peer {
+            #[cfg(target_arch = "xtensa")]
+            #[cfg(feature = "xiao-tcp-stage-diagnostics")]
+            crate::tcp_diagnostics::record(crate::tcp_diagnostics::Stage::PeerChanged);
             self.splice.revoke();
             self.generation.set(self.generation.get().wrapping_add(1));
             self.listeners.borrow_mut().wake();
@@ -550,6 +553,9 @@ async fn serve_with<
         return Err(error);
     }
     if let Some(activity) = config.activity {
+        #[cfg(target_arch = "xtensa")]
+        #[cfg(feature = "xiao-tcp-stage-diagnostics")]
+        crate::tcp_diagnostics::record(crate::tcp_diagnostics::Stage::SocksAccepted);
         config.peer_ip = activity.peer();
     }
     if client

@@ -45,6 +45,8 @@ mod reboot;
 mod serial;
 mod socks5;
 mod storage;
+#[cfg(feature = "xiao-tcp-stage-diagnostics")]
+mod tcp_diagnostics;
 mod tcp_echo;
 mod traffic;
 mod tunnel_bench;

@@ -18,6 +18,8 @@ use tailtec_core::{
     wireguard::{EntropySource, Error, Ingress, PollOutput},
 };
 
+#[cfg(feature = "xiao-tcp-stage-diagnostics")]
+use crate::tcp_diagnostics::{Stage, record};
 use crate::{control::direct::Standby, network_status::Path, traffic};
 
 use super::{
@@ -596,6 +598,20 @@ impl RelayProbe<'_> {
                 Err("DERP peer gone")
             }
             Received::Packet { sender, data } => {
+                #[cfg(feature = "xiao-tcp-stage-diagnostics")]
+                if config.activity.is_some() {
+                    let ingress = match data {
+                        [1 | 2, 0, 0, 0, ..] => Some(Stage::DerpHandshake),
+                        _ if is_service_payload(data) => Some(Stage::DerpTransport),
+                        _ => None,
+                    };
+                    if let Some(stage) = ingress {
+                        record(stage);
+                        if sender != self.peer.key() {
+                            record(Stage::DerpOtherPeer);
+                        }
+                    }
+                }
                 let admission = self.select_tcp_peer(config, sender, data, wire)?;
                 match admission {
                     Admission::Selected if is_discovery(data) => {
@@ -686,6 +702,20 @@ impl RelayProbe<'_> {
         wire: &mut [u8],
     ) -> Result<bool, &'static str> {
         let opened = self.open_datagram(sender, data, wire)?;
+        #[cfg(feature = "xiao-tcp-stage-diagnostics")]
+        if config.activity.is_some() {
+            let stage = match &opened {
+                Ok(Ingress::Reply(_)) => Some(Stage::DerpReply),
+                Ok(Ingress::HandshakeComplete | Ingress::Keepalive) => Some(Stage::DerpSession),
+                Err(Error::Policy) => Some(Stage::DerpPolicy),
+                Err(error) if error.unknown_receiver_index() => Some(Stage::DerpUnknownSession),
+                Err(_) => Some(Stage::DerpRejected),
+                _ => None,
+            };
+            if let Some(stage) = stage {
+                record(stage);
+            }
+        }
         match opened {
             Ok(Ingress::Data(plaintext)) => {
                 config.receive(self.peer, packets, plaintext)?;

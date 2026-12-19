@@ -15,6 +15,7 @@ xiao-egress-candidates = ["headless-xiao", "embassy-net/tailtec-egress-candidate
 xiao-wifi-rx-stats = ["headless-xiao", "esp-radio/tailtec-wifi-rx-stats"]
 xiao-wifi-cpu1 = ["xiao-wifi-rx-stats", "esp-radio/tailtec-wifi-cpu1"]
 xiao-memory-diagnostics = ["headless-xiao"]
+xiao-tcp-stage-diagnostics = ["xiao-memory-diagnostics"]
 xiao-cache-profile = ["xiao-memory-diagnostics"]
 xiao-flash-dio80 = ["xiao-cache-profile", "xiao-psram-full-test"]
 xiao-flash-qio80 = ["xiao-flash-dio80"]
