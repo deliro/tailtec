@@ -271,7 +271,7 @@ impl RecordCipher {
     }
 }
 
-enum X25519 {}
+struct X25519;
 
 impl DH for X25519 {
     type Key = Secret;
