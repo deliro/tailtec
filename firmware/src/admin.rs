@@ -27,6 +27,7 @@ pub const fn enabled() -> bool {
 const FRAME_DEADLINE: Duration = Duration::from_secs(3);
 const WRITE_DEADLINE: Duration = Duration::from_secs(2);
 const CLOSE_DEADLINE: Duration = Duration::from_millis(200);
+const REPLY_BYTES: usize = 160;
 
 static PROFILE_STATUS: ProfileGate = ProfileGate::new();
 static PROFILE_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
@@ -63,6 +64,8 @@ fn profile_status() -> &'static str {
 
 enum Prepared {
     Status,
+    #[cfg(feature = "xiao-memory-diagnostics")]
+    Memory,
     Reboot,
     Wifi(ProfileRequest),
     Rejected(&'static str),
@@ -72,6 +75,10 @@ impl Prepared {
     fn new(command: Result<Command, Rejection>) -> Self {
         match command {
             Ok(Command::Status) => Self::Status,
+            #[cfg(feature = "xiao-memory-diagnostics")]
+            Ok(Command::Memory) => Self::Memory,
+            #[cfg(not(feature = "xiao-memory-diagnostics"))]
+            Ok(Command::Memory) => Self::Rejected("unavailable"),
             Ok(Command::Reboot) => Self::Reboot,
             Ok(Command::WifiSet(input)) => {
                 let Some(profile) = input
@@ -91,7 +98,7 @@ impl Prepared {
         }
     }
 
-    fn reply(&self) -> heapless::String<112> {
+    fn reply(&self) -> heapless::String<REPLY_BYTES> {
         let mut reply = heapless::String::new();
         match self {
             Self::Status => {
@@ -107,6 +114,18 @@ impl Prepared {
                     crate::network_status::socks_active(),
                     crate::network_status::socks_limit(),
                     profile_status(),
+                );
+            }
+            #[cfg(feature = "xiao-memory-diagnostics")]
+            Self::Memory => {
+                let memory = crate::memory::trials::snapshot();
+                let _ = writeln!(
+                    reply,
+                    "TAILTEC ADMIN OK memory cpu0_stack_untouched={} cpu0_stack_painted={} internal_heap_free={} internal_block_upper_bound={}",
+                    memory.stack_untouched,
+                    memory.stack_painted,
+                    memory.internal_heap_free,
+                    memory.internal_block_upper_bound,
                 );
             }
             Self::Reboot => {
@@ -179,6 +198,8 @@ impl UsbInput {
                             *self = Self::RebootAt(Instant::now().saturating_add(CLOSE_DEADLINE));
                         }
                         Prepared::Wifi(request) => submit(request),
+                        #[cfg(feature = "xiao-memory-diagnostics")]
+                        Prepared::Memory => (),
                         Prepared::Status | Prepared::Rejected(_) => (),
                     }
                 }
@@ -214,7 +235,7 @@ pub async fn serve(config: Config<'_>) -> Infallible {
         return core::future::pending().await;
     };
     let mut rx = Zeroizing::new([0; 128]);
-    let mut tx = [0; 112];
+    let mut tx = [0; REPLY_BYTES];
     loop {
         let mut socket = TcpSocket::new(config.overlay, rx.as_mut(), &mut tx);
         // Also bound the time a half-open TCP connection owns the listener.

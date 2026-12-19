@@ -144,6 +144,29 @@ pub fn report_usb() {
     }
     #[cfg(feature = "xiao-cache-profile")]
     report_cache();
+    let memory = snapshot();
+    esp_println::println!(
+        "TAILTEC MEMORY TRIAL cpu0_stack_untouched={} cpu0_stack_painted={} internal_heap_free={} internal_block_upper_bound={}",
+        memory.stack_untouched,
+        memory.stack_painted,
+        memory.internal_heap_free,
+        memory.internal_block_upper_bound,
+    );
+    #[cfg(feature = "xiao-psram-adaptive")]
+    crate::psram_windows::adaptive::report();
+}
+
+/// Byte counts sampled together on CPU0. The allocator exposes free bytes per
+/// region, so the largest region's free space bounds any one allocation.
+pub struct Snapshot {
+    pub stack_untouched: usize,
+    pub stack_painted: usize,
+    pub internal_heap_free: usize,
+    pub internal_block_upper_bound: usize,
+}
+
+#[inline(never)]
+pub fn snapshot() -> Snapshot {
     let (painted, untouched) = stack_watermark();
     let heap = esp_alloc::HEAP.stats();
     let mut internal_free = 0usize;
@@ -154,13 +177,10 @@ pub fn report_usb() {
             largest_region_free = largest_region_free.max(region.free);
         }
     }
-    esp_println::println!(
-        "TAILTEC MEMORY TRIAL cpu0_stack_untouched={} cpu0_stack_painted={} internal_heap_free={} internal_block_upper_bound={}",
-        untouched,
-        painted,
-        internal_free,
-        largest_region_free,
-    );
-    #[cfg(feature = "xiao-psram-adaptive")]
-    crate::psram_windows::adaptive::report();
+    Snapshot {
+        stack_untouched: untouched,
+        stack_painted: painted,
+        internal_heap_free: internal_free,
+        internal_block_upper_bound: largest_region_free,
+    }
 }

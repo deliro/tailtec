@@ -62,6 +62,7 @@ const fn nibble(byte: u8) -> Option<u8> {
 
 pub enum Command {
     Status,
+    Memory,
     Reboot,
     WifiSet(WifiInput),
 }
@@ -158,6 +159,7 @@ impl Frame {
         }
         match command.strip_suffix(b"\r").unwrap_or(command) {
             b" status" => Ok(Command::Status),
+            b" memory" => Ok(Command::Memory),
             b" reboot" => Ok(Command::Reboot),
             command => command
                 .strip_prefix(b" wifi-set ")
@@ -194,6 +196,10 @@ mod tests {
 
     #[test]
     fn complete_frame_requires_the_owner_token() {
+        assert!(matches!(
+            parse(TOKEN, b" memory\n"),
+            Some(Ok(Command::Memory))
+        ));
         assert!(matches!(
             parse(TOKEN, b" status\n"),
             Some(Ok(Command::Status))

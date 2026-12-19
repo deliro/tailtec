@@ -19,15 +19,19 @@ import warnings
 
 PORT = 1081
 TIMEOUT = 8
-MAX_REPLY = 112
+MAX_REPLY = 160
 REPLY_PREFIX = b"TAILTEC ADMIN "
 TAILNET = IPv4Network("100.64.0.0/10")
 STATUS = re.compile(
     rb"OK status uptime_s=[0-9]+ wifi=(?:up|down) socks_active=[0-9]+ socks_limit=[0-9]+"
     rb" profile=(?:idle|pending|saved|failed)"
 )
+MEMORY = re.compile(
+    rb"OK memory cpu0_stack_untouched=[0-9]+ cpu0_stack_painted=[0-9]+"
+    rb" internal_heap_free=[0-9]+ internal_block_upper_bound=[0-9]+"
+)
 ACTION_REPLIES = {"reboot": b"OK reboot", "wifi-set": b"OK wifi-set pending"}
-ERROR_REPLIES = {b"ERR busy", b"ERR command", b"ERR denied", b"ERR frame", b"ERR profile"}
+ERROR_REPLIES = {b"ERR busy", b"ERR command", b"ERR denied", b"ERR frame", b"ERR profile", b"ERR unavailable"}
 
 
 def read_secret(use_stdin, prompt, limit):
@@ -169,6 +173,8 @@ def action_reply(reply, command):
         return payload
     if command == "status" and STATUS.fullmatch(payload):
         return payload
+    if command == "memory" and MEMORY.fullmatch(payload):
+        return payload
     if command in ACTION_REPLIES and payload == ACTION_REPLIES[command]:
         return payload
     return None
@@ -261,7 +267,7 @@ def main():
     parser.add_argument("--token-stdin", action="store_true", help="read the token from standard input")
     parser.add_argument("--ssid", help="Wi-Fi network name for wifi-set")
     parser.add_argument("--password-stdin", action="store_true", help="read the Wi-Fi password from standard input")
-    parser.add_argument("command", choices=("status", "reboot", "wifi-set"))
+    parser.add_argument("command", choices=("status", "memory", "reboot", "wifi-set"))
     args = parser.parse_args()
 
     if args.tailnet is not None and args.tailnet not in TAILNET:
