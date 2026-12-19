@@ -14,16 +14,22 @@ ADMIN = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ADMIN)
 LOCAL = "100.64.0.10"
 REMOTE = "100.64.0.11"
+NODE_ID = "nTailtecCNTRL"
+OTHER_NODE_ID = "nOtherCNTRL"
+WIFI_REQUEST = b"@" + b"1" * 64 + b" wifi-set 6578616d706c65 70617373776f7264\n"
 STATUS = b"TAILTEC ADMIN OK status uptime_s=12 wifi=up socks_active=1 socks_limit=64 profile=idle\r\n"
 REBOOT = b"TAILTEC ADMIN OK reboot\r\n"
 WIFI = b"TAILTEC ADMIN OK wifi-set pending\r\n"
 
 
-def tailscale_status(*addresses):
+def tailscale_status(*addresses, node_id=NODE_ID):
+    peer = {"TailscaleIPs": list(addresses), "InNetworkMap": True, "UserID": 42}
+    if node_id is not None:
+        peer["ID"] = node_id
     return {
         "BackendState": "Running",
         "Self": {"TailscaleIPs": [LOCAL]},
-        "Peer": {"node": {"TailscaleIPs": list(addresses), "InNetworkMap": True}},
+        "Peer": {"node": peer},
     }
 
 
@@ -60,8 +66,53 @@ class AdminClientTest(unittest.TestCase):
             with self.subTest(remote=remote), patch.object(ADMIN.socket, "socket") as opened:
                 with patch.object(ADMIN, "command_output", return_value=ADMIN.json.dumps(tailscale_status(REMOTE))):
                     with self.assertRaises(RuntimeError):
-                        ADMIN.from_tailnet(IPv4Address(remote), b"secret")
+                        ADMIN.from_tailnet(IPv4Address(remote), NODE_ID, b"secret")
                 opened.assert_not_called()
+
+    def test_tailnet_command_requires_pin_before_reading_secrets(self):
+        for options in ([], ["--node-id", ""], ["--node-id", " "]):
+            argv = ["tailtec-admin.py", "--tailnet", REMOTE, *options, "status"]
+            with self.subTest(options=options), patch.object(ADMIN.sys, "argv", argv), \
+                 patch.object(ADMIN.sys, "stderr"), patch.object(ADMIN, "owner_token") as token:
+                with self.assertRaises(SystemExit) as result:
+                    ADMIN.main()
+                self.assertEqual(result.exception.code, 2)
+                token.assert_not_called()
+
+    def test_usb_command_does_not_require_pin(self):
+        argv = ["tailtec-admin.py", "--usb", "/dev/example", "status"]
+        token = b"1" * 64
+        with patch.object(ADMIN.sys, "argv", argv), patch.object(ADMIN.sys, "stdout"), \
+             patch.object(ADMIN, "owner_token", return_value=token), \
+             patch.object(ADMIN, "from_usb", return_value=STATUS) as usb:
+            self.assertEqual(ADMIN.main(), 0)
+            usb.assert_called_once_with("/dev/example", b"@" + token + b" status\n", token, "status")
+
+    def test_missing_or_different_stable_id_rejects_even_a_peer_with_the_same_owner(self):
+        for node_id in (None, "", 42, OTHER_NODE_ID):
+            status = tailscale_status(REMOTE, node_id=node_id)
+            status["Peer"]["original"] = tailscale_status("100.64.0.12")["Peer"]["node"]
+            with self.subTest(node_id=node_id), patch.object(ADMIN.sys, "platform", "darwin"), \
+                 patch.object(ADMIN, "command_output", return_value=ADMIN.json.dumps(status)), \
+                 patch.object(ADMIN.socket, "socket") as opened:
+                with self.assertRaisesRegex(RuntimeError, "expected stable node ID"):
+                    ADMIN.from_tailnet(IPv4Address(REMOTE), NODE_ID, WIFI_REQUEST)
+                opened.assert_not_called()
+
+    def test_reassignment_during_connect_prevents_secrets_from_leaving(self):
+        snapshots = [ADMIN.json.dumps(tailscale_status(REMOTE, node_id=node_id))
+                     for node_id in (NODE_ID, OTHER_NODE_ID)]
+        with patch.object(ADMIN.sys, "platform", "darwin"), \
+             patch.object(ADMIN, "command_output", side_effect=snapshots), \
+             patch.object(ADMIN, "tailnet_interface", return_value="utun5"), \
+             patch.object(ADMIN.socket, "if_nametoindex", return_value=42), \
+             patch.object(ADMIN.socket, "socket") as opened:
+            connection = opened.return_value.__enter__.return_value
+            connection.getsockname.return_value = (LOCAL, 2020)
+            with self.assertRaisesRegex(RuntimeError, "expected stable node ID"):
+                ADMIN.from_tailnet(IPv4Address(REMOTE), NODE_ID, WIFI_REQUEST)
+            connection.connect.assert_called_once_with((REMOTE, 1081))
+            connection.sendall.assert_not_called()
 
     def test_mac_requires_unique_point_to_point_utun_interface(self):
         valid = f"utun5: flags=8051<UP,POINTOPOINT,RUNNING>\n\tinet {LOCAL} netmask 0xffffffff\n"
@@ -99,7 +150,7 @@ class AdminClientTest(unittest.TestCase):
                     else:
                         getattr(connection, phase).side_effect = PermissionError
                     with self.assertRaises((PermissionError, RuntimeError)):
-                        ADMIN.from_tailnet(IPv4Address(REMOTE), b"secret")
+                        ADMIN.from_tailnet(IPv4Address(REMOTE), NODE_ID, b"secret")
                     connection.sendall.assert_not_called()
 
     def test_bound_connection_sends_request_after_source_check(self):
@@ -111,7 +162,7 @@ class AdminClientTest(unittest.TestCase):
             connection = opened.return_value.__enter__.return_value
             connection.getsockname.return_value = (LOCAL, 2020)
             connection.recv.side_effect = [REBOOT[:10], REBOOT[10:]]
-            self.assertEqual(ADMIN.from_tailnet(IPv4Address(REMOTE), b"secret"), REBOOT)
+            self.assertEqual(ADMIN.from_tailnet(IPv4Address(REMOTE), NODE_ID, b"secret"), REBOOT)
             set_interface = connection.method_calls.index(unittest.mock.call.setsockopt(socket.IPPROTO_IP, 25, 42))
             set_source = connection.method_calls.index(unittest.mock.call.bind((LOCAL, 0)))
             connect = connection.method_calls.index(unittest.mock.call.connect((REMOTE, 1081)))

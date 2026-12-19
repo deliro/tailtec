@@ -90,7 +90,7 @@ def command_output(argv, limit):
                 command.kill()
 
 
-def local_tailnet_ip(status, remote):
+def local_tailnet_ip(status, remote, expected_node_id):
     if not isinstance(status, dict) or status.get("BackendState") != "Running":
         raise RuntimeError("The local Tailscale client must be running")
     local = status.get("Self")
@@ -107,7 +107,14 @@ def local_tailnet_ip(status, remote):
     ]
     if len(addresses) != 1 or len(matches) != 1:
         raise RuntimeError("The local Tailscale status must identify the local address and a current remote peer")
+    if not expected_node_id or matches[0].get("ID") != expected_node_id:
+        raise RuntimeError("The target Tailscale IPv4 does not match the expected stable node ID")
     return addresses[0]
+
+
+def verified_local_tailnet_ip(remote, expected_node_id):
+    status = json.loads(command_output(["tailscale", "status", "--json"], 2 * 1024 * 1024))
+    return local_tailnet_ip(status, remote, expected_node_id)
 
 
 def tailnet_interface(local, platform):
@@ -130,12 +137,11 @@ def tailnet_interface(local, platform):
     return matches[0][0]
 
 
-def from_tailnet(address, request):
+def from_tailnet(address, expected_node_id, request):
     if sys.platform not in ("darwin", "linux"):
         raise RuntimeError("Remote administration requires a kernel Tailscale tunnel on macOS or Linux")
     remote = str(address)
-    status = json.loads(command_output(["tailscale", "status", "--json"], 2 * 1024 * 1024))
-    local = local_tailnet_ip(status, remote)
+    local = verified_local_tailnet_ip(remote, expected_node_id)
     interface = tailnet_interface(local, sys.platform)
     deadline = time.monotonic() + TIMEOUT
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as connection:
@@ -150,6 +156,8 @@ def from_tailnet(address, request):
         connection.connect((remote, PORT))
         if connection.getsockname()[0] != local:
             raise RuntimeError("TCP did not bind to the local Tailscale address")
+        if verified_local_tailnet_ip(remote, expected_node_id) != local:
+            raise RuntimeError("The local Tailscale IPv4 changed while connecting")
         connection.settimeout(time_left(deadline))
         connection.sendall(request)
         reply = bytearray()
@@ -264,14 +272,20 @@ def main():
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--usb", metavar="DEVICE")
     target.add_argument("--tailnet", metavar="IPV4", type=IPv4Address)
+    parser.add_argument("--node-id", metavar="ID", help="expected Tailscale stable node ID for --tailnet")
     parser.add_argument("--token-stdin", action="store_true", help="read the token from standard input")
     parser.add_argument("--ssid", help="Wi-Fi network name for wifi-set")
     parser.add_argument("--password-stdin", action="store_true", help="read the Wi-Fi password from standard input")
     parser.add_argument("command", choices=("status", "memory", "reboot", "wifi-set"))
     args = parser.parse_args()
 
-    if args.tailnet is not None and args.tailnet not in TAILNET:
-        parser.error("--tailnet must be the node's Tailscale IPv4 address")
+    if args.tailnet is not None:
+        if args.tailnet not in TAILNET:
+            parser.error("--tailnet must be the node's Tailscale IPv4 address")
+        if args.node_id is None or re.fullmatch(r"[!-~]+", args.node_id) is None:
+            parser.error("--tailnet requires --node-id with the expected Tailscale stable node ID")
+    elif args.node_id is not None:
+        parser.error("--node-id applies to --tailnet")
     if args.command == "wifi-set" and args.ssid is None:
         parser.error("wifi-set requires --ssid")
     if args.command != "wifi-set" and (args.ssid is not None or args.password_stdin):
@@ -282,7 +296,10 @@ def main():
         if args.command == "wifi-set":
             command += b" " + wifi_fields(args.ssid, args.password_stdin)
         request = b"@" + token + b" " + command + b"\n"
-        reply = from_usb(args.usb, request, token, args.command) if args.usb else from_tailnet(args.tailnet, request)
+        if args.usb:
+            reply = from_usb(args.usb, request, token, args.command)
+        else:
+            reply = from_tailnet(args.tailnet, args.node_id, request)
     except (OSError, EOFError, ValueError, RuntimeError, subprocess.TimeoutExpired, getpass.GetPassWarning) as error:
         parser.exit(1, f"{error}\n")
     if not reply.startswith(REPLY_PREFIX) or not reply.endswith(b"\n"):
