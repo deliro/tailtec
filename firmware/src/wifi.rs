@@ -56,7 +56,7 @@ use crate::control::{
 use crate::storage::{Profile, Profiles, Storage};
 use crate::{
     Services, clock_sync, control, dhcp, http, identity,
-    net_runner::RunnerPoll,
+    net_runner::{RunnerPoll, RunnerWakeSlot},
     network_status, portal,
     serial::Serial,
     tunnel_bench::{SOCKS_PORT, SocksMode},
@@ -219,7 +219,6 @@ enum WatchEnd {
 struct Autonomous {
     at: Instant,
     backoff: retry::ControlBackoff,
-    // Reserve wake storage before the control stream starts using the heap.
     overlay_poll: RunnerPoll,
     clock: Option<clock_refresh::RefreshClock>,
     discovery: Option<Discovery>,
@@ -230,10 +229,11 @@ struct Autonomous {
 
 impl Autonomous {
     fn now() -> Self {
+        static OVERLAY_WAKE: RunnerWakeSlot = RunnerWakeSlot::new();
         Self {
             at: Instant::now(),
             backoff: retry::ControlBackoff::default(),
-            overlay_poll: RunnerPoll::new(),
+            overlay_poll: OVERLAY_WAKE.take(),
             clock: None,
             discovery: None,
             prefer_tls: false,
@@ -357,6 +357,7 @@ pub async fn check(
     watchdog: Rwdt,
     #[cfg(feature = "xiao-wifi-cpu1")] boot: crate::reboot::Boot,
 ) {
+    static STATION_WAKE: RunnerWakeSlot = RunnerWakeSlot::new();
     let config = ControllerConfig::default()
         // Cap vendor-owned frames at one full tunnel TCP receive burst.
         .with_dynamic_rx_buf_num(20)
@@ -416,7 +417,7 @@ pub async fn check(
         mac,
         services,
     ));
-    let mut runner_poll = RunnerPoll::new();
+    let mut runner_poll = STATION_WAKE.take();
     let runner_poll = runner_poll.lease();
     join3(
         poll_fn(|cx| {

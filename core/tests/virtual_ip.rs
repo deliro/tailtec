@@ -94,6 +94,7 @@ impl Wake for Wakes {
 
 #[test]
 fn idle_listener_does_not_reschedule_itself_but_incoming_packets_wake_it() {
+    static WAKE: net_runner::RunnerWakeSlot = net_runner::RunnerWakeSlot::new();
     let mut link = VirtualIp::new();
     let (device, mut tunnel) = link.split(|_, _| true);
     let mut resources = StackResources::<2>::new();
@@ -111,7 +112,7 @@ fn idle_listener_does_not_reschedule_itself_but_incoming_packets_wake_it() {
     let wake_count = Arc::new(Wakes::default());
     let waker = Waker::from(Arc::clone(&wake_count));
     let mut context = Context::from_waker(&waker);
-    let mut runner_poll = net_runner::RunnerPoll::new();
+    let mut runner_poll = WAKE.take();
     let runner_poll = runner_poll.lease();
 
     for _ in 0..2 {
@@ -163,22 +164,72 @@ fn stack_resources_release_registered_wakers_on_reuse_and_drop() {
 
 #[test]
 fn a_reused_runner_defers_wakes_between_leases() {
-    let mut runner_poll = net_runner::RunnerPoll::new();
+    static WAKE: net_runner::RunnerWakeSlot = net_runner::RunnerWakeSlot::new();
+    let mut runner_poll = WAKE.take();
     for _ in 0..2 {
         let parent = Arc::new(Wakes::default());
         let parent_waker = Waker::from(Arc::clone(&parent));
         let runner_waker = {
             let lease = runner_poll.lease();
-            let runner = pin!(poll_fn(|cx| Poll::Ready(cx.waker().clone())));
-            let Poll::Ready(waker) = lease.poll(runner, &parent_waker) else {
-                panic!("expected the runner waker");
-            };
+            let waker = capture_runner_waker(&lease, &parent_waker);
             waker.wake_by_ref();
             waker
         };
-        runner_waker.wake();
+        let weak = Arc::downgrade(&parent);
         assert_eq!(parent.0.load(Ordering::Relaxed), 1);
+        drop(parent_waker);
+        drop(parent);
+        assert!(weak.upgrade().is_none());
+        runner_waker.wake();
     }
+}
+
+#[test]
+fn runner_slots_keep_cross_thread_wakes_separate_and_retire_stale_wakes() {
+    static FIRST: net_runner::RunnerWakeSlot = net_runner::RunnerWakeSlot::new();
+    static SECOND: net_runner::RunnerWakeSlot = net_runner::RunnerWakeSlot::new();
+    let mut first = FIRST.take();
+    let mut second = SECOND.take();
+    let first_parent = Arc::new(Wakes::default());
+    let second_parent = Arc::new(Wakes::default());
+    let first_parent_waker = Waker::from(Arc::clone(&first_parent));
+    let second_parent_waker = Waker::from(Arc::clone(&second_parent));
+    let first_lease = first.lease();
+    let second_lease = second.lease();
+    let first_waker = capture_runner_waker(&first_lease, &first_parent_waker);
+    let second_waker = capture_runner_waker(&second_lease, &second_parent_waker);
+
+    let cross_thread = first_waker.clone();
+    std::thread::spawn(move || cross_thread.wake())
+        .join()
+        .unwrap();
+    assert_eq!(first_parent.0.load(Ordering::Relaxed), 1);
+    assert_eq!(second_parent.0.load(Ordering::Relaxed), 0);
+
+    let racing_waker = first_waker.clone();
+    let racing_thread = std::thread::spawn(move || racing_waker.wake());
+    drop(first_lease);
+    racing_thread.join().unwrap();
+    assert!((1..=2).contains(&first_parent.0.load(Ordering::Relaxed)));
+    let retired_parent = Arc::downgrade(&first_parent);
+    drop(first_parent_waker);
+    drop(first_parent);
+    assert!(retired_parent.upgrade().is_none());
+    drop(first);
+    std::thread::spawn(move || first_waker.wake_by_ref())
+        .join()
+        .unwrap();
+    second_waker.wake_by_ref();
+    assert_eq!(second_parent.0.load(Ordering::Relaxed), 1);
+}
+
+fn capture_runner_waker(lease: &net_runner::RunnerPollLease<'_>, parent: &Waker) -> Waker {
+    let runner = pin!(poll_fn(|cx| Poll::Ready(cx.waker().clone())));
+    match lease.poll(runner, parent) {
+        Poll::Ready(waker) => Some(waker),
+        Poll::Pending => None,
+    }
+    .unwrap()
 }
 
 #[test]

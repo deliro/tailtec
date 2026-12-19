@@ -1,45 +1,70 @@
-use alloc::{sync::Arc, task::Wake};
 use core::{
     future::Future,
     pin::Pin,
     sync::atomic::{AtomicBool, Ordering::Relaxed},
-    task::{Context, Poll, Waker},
+    task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
 };
 
 use embassy_sync::waitqueue::AtomicWaker;
+use static_cell::ConstStaticCell;
 
 struct RunnerWake {
     parent: AtomicWaker,
     deferred: AtomicBool,
 }
 
-impl Wake for RunnerWake {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
+pub struct RunnerWakeSlot(ConstStaticCell<RunnerWake>);
+
+impl RunnerWakeSlot {
+    pub const fn new() -> Self {
+        Self(ConstStaticCell::new(RunnerWake {
+            parent: AtomicWaker::new(),
+            deferred: AtomicBool::new(true),
+        }))
     }
 
-    fn wake_by_ref(self: &Arc<Self>) {
-        if !self.deferred.load(Relaxed) {
-            self.parent.wake();
-        }
+    pub fn take(&'static self) -> RunnerPoll {
+        let state = self.0.take();
+        let waker = state.waker();
+        RunnerPoll { state, waker }
     }
 }
 
+#[allow(
+    unsafe_code,
+    reason = "The runner waker borrows its shared state for the lifetime of the program."
+)]
+impl RunnerWake {
+    const fn waker(&'static self) -> Waker {
+        // SAFETY: The vtable accepts only a pointer to a shared `RunnerWake`
+        // in static storage. Its synchronized fields allow calls on any thread.
+        unsafe { Waker::new(core::ptr::from_ref(self).cast(), &Self::VTABLE) }
+    }
+
+    const VTABLE: RawWakerVTable =
+        RawWakerVTable::new(Self::clone_waker, Self::wake, Self::wake, Self::drop_waker);
+
+    const fn clone_waker(data: *const ()) -> RawWaker {
+        RawWaker::new(data, &Self::VTABLE)
+    }
+
+    unsafe fn wake(data: *const ()) {
+        // SAFETY: `waker` supplies the original pointer and retains its provenance.
+        let state = unsafe { &*data.cast::<Self>() };
+        if !state.deferred.load(Relaxed) {
+            state.parent.wake();
+        }
+    }
+
+    const fn drop_waker(_: *const ()) {}
+}
+
 pub struct RunnerPoll {
-    state: Arc<RunnerWake>,
+    state: &'static RunnerWake,
     waker: Waker,
 }
 
 impl RunnerPoll {
-    pub fn new() -> Self {
-        let state = Arc::new(RunnerWake {
-            parent: AtomicWaker::new(),
-            deferred: AtomicBool::new(true),
-        });
-        let waker = Waker::from(Arc::clone(&state));
-        Self { state, waker }
-    }
-
     pub const fn lease(&mut self) -> RunnerPollLease<'_> {
         RunnerPollLease(self)
     }
@@ -66,5 +91,6 @@ impl RunnerPollLease<'_> {
 impl Drop for RunnerPollLease<'_> {
     fn drop(&mut self) {
         self.defer();
+        self.0.state.parent.register(Waker::noop());
     }
 }
