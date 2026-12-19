@@ -33,7 +33,9 @@ WIFI_JOIN = (
 )
 WIFI_XIAO = f"{WIFI_PREFIX}tailtec_firmware::wifi::check::{{closure#0}}>"
 WIFI_ROOT_POLLS = (WIFI_JOIN, WIFI_XIAO)
-WIFI_STORAGE = "tailtec_firmware::wifi::load_station_storage"
+WIFI_BOOT = f"{WIFI_PREFIX}tailtec_firmware::wifi::boot_storage::load::{{closure#0}}>"
+WIFI_STORAGE = "<tailtec_firmware::storage::Storage>::load"
+IDENTITY_SCAN = "tailtec_firmware::identity::scan"
 WIFI_SAVE = "tailtec_firmware::wifi::check_and_save::{closure#0}"
 WIFI_INLINE_SERVE = "tailtec_firmware::wifi::serve::{closure#0}"
 WIFI_INLINE_DISPATCH = "tailtec_firmware::wifi::dispatch_command::{closure#0}"
@@ -46,6 +48,7 @@ MAX_SAVE_FRAME = 6144
 WIFI_BUDGETS = {
     WIFI_POLLS["dispatch_command"]: 5120,
     WIFI_STORAGE: 5120,
+    IDENTITY_SCAN: 5120,
     WIFI_SAVE: MAX_SAVE_FRAME,
     WIFI_INLINE_DISPATCH: MAX_SAVE_FRAME,
 }
@@ -164,7 +167,8 @@ def check(disassembly: str, symbol_table: str = "") -> dict[str, int]:
         name = symbol[1]
         if not (
             name.startswith((*SERVICE_PREFIXES, WIFI_PREFIX))
-            or name in (WIFI_JOIN, WIFI_STORAGE, WIFI_SAVE, WIFI_INLINE_SERVE, WIFI_INLINE_DISPATCH)
+            or name in (WIFI_JOIN, WIFI_STORAGE, IDENTITY_SCAN, WIFI_SAVE,
+                        WIFI_INLINE_SERVE, WIFI_INLINE_DISPATCH)
         ):
             continue
         if name in frames:
@@ -183,7 +187,7 @@ def check(disassembly: str, symbol_table: str = "") -> dict[str, int]:
     # On XIAO the USB command is the only save call site. LTO can inline it
     # into the dispatch poll body, then inline that body into the wrapper.
     inlined_save = xiao and WIFI_SAVE not in frames
-    required = (SERVICE_POLL, WIFI_STORAGE, *wifi_polls.values())
+    required = (SERVICE_POLL, WIFI_BOOT, WIFI_STORAGE, IDENTITY_SCAN, *wifi_polls.values())
     if not inlined_save:
         required += (WIFI_SAVE,)
     for name in required:

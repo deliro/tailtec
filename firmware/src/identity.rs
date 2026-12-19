@@ -4,7 +4,8 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 use crate::flash_layout::{
-    IDENTITY_START as PARTITION_START, PROFILES_START as PARTITION_END, validate,
+    IDENTITY_START as PARTITION_START, LayoutError, PROFILES_START as PARTITION_END, ReadError,
+    retry_reads, validate,
 };
 
 // Each slot has a marker, two X25519 secrets, CRC-32, a commit word and erased padding.
@@ -26,6 +27,7 @@ struct Aligned<T>(T);
 pub enum Error {
     Partition,
     Contents,
+    Read,
     Flash,
     Entropy,
     Full,
@@ -95,15 +97,36 @@ enum Slot {
     Committed(DeviceIdentity),
 }
 
-pub fn load_or_create(flash: &mut FlashStorage<'_>) -> Result<DeviceIdentity, Error> {
-    validate(flash).map_err(|_| Error::Partition)?;
+enum Journal {
+    ProvisionAt(u32),
+    Saved(DeviceIdentity),
+}
+
+pub async fn load_or_create(flash: &mut FlashStorage<'_>) -> Result<DeviceIdentity, Error> {
+    let (flash, journal) = retry_reads(flash, |flash| match scan(flash) {
+        Err(Error::Read) => Err(flash),
+        result => Ok((flash, result)),
+    })
+    .await;
+    match journal? {
+        Journal::Saved(identity) => Ok(identity),
+        Journal::ProvisionAt(address) => provision(flash, address).await,
+    }
+}
+
+#[inline(never)]
+fn scan(flash: &mut FlashStorage<'_>) -> Result<Journal, Error> {
+    validate(flash).map_err(|error| match error {
+        LayoutError::Invalid => Error::Partition,
+        LayoutError::Read(error) => read_error(error),
+    })?;
     let mut blank = None;
     let mut identity = None;
     let mut slot = Aligned(Zeroizing::new([0; SLOT_BYTES]));
     for address in (PARTITION_START..PARTITION_END).step_by(SLOT_BYTES) {
         flash
             .read_nor(address, slot.0.as_mut())
-            .map_err(|_| Error::Flash)?;
+            .map_err(|error| read_error(error.into()))?;
         match read_slot(slot.0.as_ref())? {
             Slot::Blank => blank = blank.or(Some(address)),
             Slot::Interrupted if blank.is_none() && identity.is_none() => (),
@@ -114,12 +137,12 @@ pub fn load_or_create(flash: &mut FlashStorage<'_>) -> Result<DeviceIdentity, Er
         }
     }
     if let Some(saved) = identity {
-        return Ok(saved);
+        return Ok(Journal::Saved(saved));
     }
-    provision(flash, blank.ok_or(Error::Full)?)
+    blank.map(Journal::ProvisionAt).ok_or(Error::Full)
 }
 
-fn provision(flash: &mut FlashStorage<'_>, address: u32) -> Result<DeviceIdentity, Error> {
+async fn provision(flash: &mut FlashStorage<'_>, address: u32) -> Result<DeviceIdentity, Error> {
     let identity = DeviceIdentity::generate()?;
     let mut encoded = Aligned(Zeroizing::new([u8::MAX; SLOT_BYTES]));
     let (body, footer) = encoded.0.split_at_mut(CRC_OFFSET);
@@ -137,12 +160,12 @@ fn provision(flash: &mut FlashStorage<'_>, address: u32) -> Result<DeviceIdentit
         .write_nor(address, &Aligned(MAGIC).0)
         .map_err(|_| Error::Flash)?;
     let mut readback = Aligned(Zeroizing::new([0; SLOT_BYTES]));
-    flash
-        .read_nor(
-            address,
-            readback.0.first_chunk_mut::<4>().ok_or(Error::Contents)?,
-        )
-        .map_err(|_| Error::Flash)?;
+    verify_read(
+        flash,
+        address,
+        readback.0.first_chunk_mut::<4>().ok_or(Error::Contents)?,
+    )
+    .await?;
     if readback.0.first_chunk::<4>() != Some(&MAGIC) {
         return Err(Error::Verification);
     }
@@ -155,9 +178,7 @@ fn provision(flash: &mut FlashStorage<'_>, address: u32) -> Result<DeviceIdentit
                 .ok_or(Error::Contents)?,
         )
         .map_err(|_| Error::Flash)?;
-    flash
-        .read_nor(address, readback.0.as_mut())
-        .map_err(|_| Error::Flash)?;
+    verify_read(flash, address, readback.0.as_mut()).await?;
     if *readback.0 != *encoded.0 {
         return Err(Error::Verification);
     }
@@ -165,9 +186,7 @@ fn provision(flash: &mut FlashStorage<'_>, address: u32) -> Result<DeviceIdentit
     flash
         .write_nor(footer_address, &Aligned(COMMIT).0)
         .map_err(|_| Error::Flash)?;
-    flash
-        .read_nor(address, readback.0.as_mut())
-        .map_err(|_| Error::Flash)?;
+    verify_read(flash, address, readback.0.as_mut()).await?;
     encoded
         .0
         .get_mut(COMMIT_OFFSET..RECORD_BYTES)
@@ -177,6 +196,31 @@ fn provision(flash: &mut FlashStorage<'_>, address: u32) -> Result<DeviceIdentit
         return Err(Error::Verification);
     }
     Ok(identity)
+}
+
+async fn verify_read(
+    flash: &mut FlashStorage<'_>,
+    address: u32,
+    readback: &mut [u8],
+) -> Result<(), Error> {
+    // Keep the address and encoded record across waits; a read fault must
+    // never turn a partially written slot into another provisioning attempt.
+    retry_reads((flash, readback), |(flash, readback)| {
+        match flash.read_nor(address, readback) {
+            Err(error) if matches!(ReadError::from(error), ReadError::Transient) => {
+                Err((flash, readback))
+            }
+            result => Ok(result.map_err(|_| Error::Flash)),
+        }
+    })
+    .await
+}
+
+const fn read_error(error: ReadError) -> Error {
+    match error {
+        ReadError::Transient => Error::Read,
+        ReadError::Permanent => Error::Flash,
+    }
 }
 
 fn read_slot(slot: &[u8]) -> Result<Slot, Error> {

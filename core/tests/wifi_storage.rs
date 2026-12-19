@@ -10,6 +10,8 @@
 extern crate self as esp_hal;
 extern crate self as esp_storage;
 
+#[path = "../../firmware/src/wifi/boot_storage.rs"]
+mod boot_storage;
 #[path = "../../firmware/src/flash_layout.rs"]
 mod flash_layout;
 #[path = "../../firmware/src/identity.rs"]
@@ -17,6 +19,12 @@ mod identity;
 #[path = "../../firmware/src/storage.rs"]
 mod storage;
 
+use core::{
+    future::Future as _,
+    pin::pin,
+    task::{Context, Poll, Waker},
+};
+use embassy_time::{Duration, MockDriver};
 use storage::{Profile, Profiles, Storage};
 
 const BASE: u32 = 0x007f_e000;
@@ -35,13 +43,27 @@ const PROFILE_FIELDS: [(&str, &str); 5] = [
     ("Test Network 5", "testpw05"),
 ];
 
+#[derive(Debug)]
 pub struct Flash<'a>(&'a mut Image);
 
 type FlashStorage<'a> = Flash<'a>;
 
-struct PowerCut;
+#[derive(Clone, Copy, Debug)]
+pub enum FlashStorageError {
+    IoError,
+    IoTimeout,
+    PowerCut,
+}
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
+struct ReadFault {
+    offset: u32,
+    skip: usize,
+    remaining: usize,
+    error: FlashStorageError,
+}
+
+#[derive(Clone, Debug)]
 struct Image {
     bytes: [u8; 3 * SECTOR],
     erase_counts: [usize; 3],
@@ -50,6 +72,7 @@ struct Image {
     exhaust_final_bit: bool,
     flash_capacity: usize,
     layout_marker: [u8; 16],
+    read_fault: Option<ReadFault>,
 }
 
 impl Default for Image {
@@ -62,14 +85,15 @@ impl Default for Image {
             exhaust_final_bit: false,
             flash_capacity: END as usize,
             layout_marker: MARKER,
+            read_fault: None,
         }
     }
 }
 
 impl Image {
-    const fn consume_power(&mut self) -> Result<(), PowerCut> {
+    const fn consume_power(&mut self) -> Result<(), FlashStorageError> {
         if self.power == 0 {
-            return Err(PowerCut);
+            return Err(FlashStorageError::PowerCut);
         }
         self.power -= 1;
         Ok(())
@@ -87,11 +111,25 @@ impl Flash<'_> {
         self.0.flash_capacity
     }
 
-    fn read_nor(&mut self, offset: u32, data: &mut [u8]) -> Result<(), PowerCut> {
+    fn read_nor(&mut self, offset: u32, data: &mut [u8]) -> Result<(), FlashStorageError> {
         assert!((offset as usize).is_multiple_of(WORD));
         assert!(data.len().is_multiple_of(WORD));
         assert!((data.as_ptr() as usize).is_multiple_of(WORD));
         assert_eq!(self.capacity(), END as usize);
+        if let Some(fault) = self
+            .0
+            .read_fault
+            .as_mut()
+            .filter(|fault| fault.offset == offset)
+        {
+            if fault.skip != 0 {
+                fault.skip -= 1;
+            } else if fault.remaining != 0 {
+                fault.remaining -= 1;
+                data.fill(0xff);
+                return Err(fault.error);
+            }
+        }
         if offset == MARKER_START {
             data.copy_from_slice(&self.0.layout_marker);
             return Ok(());
@@ -102,7 +140,7 @@ impl Flash<'_> {
         Ok(())
     }
 
-    fn erase(&mut self, from: u32, to: u32) -> Result<(), PowerCut> {
+    fn erase(&mut self, from: u32, to: u32) -> Result<(), FlashStorageError> {
         assert!((from as usize).is_multiple_of(SECTOR));
         assert_eq!((to - from) as usize, SECTOR);
         let start = flash_index(from);
@@ -119,7 +157,7 @@ impl Flash<'_> {
         Ok(())
     }
 
-    fn write_nor(&mut self, offset: u32, data: &[u8]) -> Result<(), PowerCut> {
+    fn write_nor(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashStorageError> {
         assert!((offset as usize).is_multiple_of(WORD));
         assert!(data.len().is_multiple_of(WORD));
         assert!((data.as_ptr() as usize).is_multiple_of(WORD));
@@ -138,7 +176,7 @@ impl Flash<'_> {
             }
         }
         if self.0.exhaust_final_bit && self.0.power == 0 {
-            return Err(PowerCut);
+            return Err(FlashStorageError::PowerCut);
         }
         Ok(())
     }
@@ -172,17 +210,23 @@ mod rng {
     }
 }
 
+fn load_identity(
+    flash: &mut FlashStorage<'_>,
+) -> Result<identity::DeviceIdentity, identity::Error> {
+    embassy_futures::block_on(identity::load_or_create(flash))
+}
+
 #[test]
 fn identity_survives_reboot_with_distinct_keys_and_without_writes() {
     let mut image = Image::default();
-    let keys = identity::load_or_create(&mut Flash(&mut image)).unwrap();
+    let keys = load_identity(&mut Flash(&mut image)).unwrap();
     let machine = keys.machine_public_key();
     let node = keys.node_public_key();
     assert_ne!(machine, node);
     let snapshot = image.bytes;
 
     image.power = 0;
-    let reboot = identity::load_or_create(&mut Flash(&mut image)).unwrap();
+    let reboot = load_identity(&mut Flash(&mut image)).unwrap();
     assert_eq!(reboot.machine_private_key(), keys.machine_private_key());
     assert_eq!(reboot.machine_public_key(), machine);
     assert_eq!(reboot.node_public_key(), node);
@@ -190,9 +234,124 @@ fn identity_survives_reboot_with_distinct_keys_and_without_writes() {
 }
 
 #[test]
+fn station_boot_recovers_identity_and_profiles_after_transient_reads() {
+    let mut image = Image::default();
+    let saved = load_identity(&mut Flash(&mut image)).unwrap();
+    Storage::new(Flash(&mut image))
+        .unwrap()
+        .save(profile(0))
+        .unwrap();
+    let bytes = image.bytes;
+    let erase_counts = image.erase_counts;
+    image.power = 0;
+    let clock = MockDriver::get();
+    let mut context = Context::from_waker(Waker::noop());
+
+    for (offset, skip, error, delays) in [
+        (
+            MARKER_START,
+            0,
+            FlashStorageError::IoTimeout,
+            [100].as_slice(),
+        ),
+        (
+            MARKER_START,
+            1,
+            FlashStorageError::IoError,
+            [100].as_slice(),
+        ),
+        (
+            IDENTITY_START,
+            0,
+            FlashStorageError::IoTimeout,
+            [100].as_slice(),
+        ),
+        (
+            BASE,
+            0,
+            FlashStorageError::IoError,
+            [100, 200, 400, 800, 1600, 3200, 5000, 5000].as_slice(),
+        ),
+    ] {
+        image.read_fault = Some(ReadFault {
+            offset,
+            skip,
+            remaining: delays.len(),
+            error,
+        });
+        {
+            let mut loading = pin!(boot_storage::load(Flash(&mut image)));
+            for &millis in delays {
+                assert!(loading.as_mut().poll(&mut context).is_pending());
+                clock.advance(Duration::from_millis(millis - 1));
+                assert!(loading.as_mut().poll(&mut context).is_pending());
+                clock.advance(Duration::from_millis(1));
+            }
+            let result = match loading.as_mut().poll(&mut context) {
+                Poll::Ready(result) => Some(result),
+                Poll::Pending => None,
+            };
+            let (identity, storage, profiles) = result.unwrap();
+            let identity = identity.unwrap();
+            let profiles = profiles.unwrap();
+            assert!(storage.is_some());
+            assert_eq!(identity.machine_private_key(), saved.machine_private_key());
+            assert_eq!(identity.node_private_key(), saved.node_private_key());
+            assert_eq!(profiles.iter().next().unwrap().ssid(), PROFILE_FIELDS[0].0);
+        }
+        assert_eq!(image.bytes, bytes);
+        assert_eq!(image.erase_counts, erase_counts);
+    }
+
+    let mut blank = Image::default();
+    let mut loading = pin!(boot_storage::load(Flash(&mut blank)));
+    assert!(matches!(
+        loading.as_mut().poll(&mut context),
+        Poll::Ready((Some(_), Some(_), Some(profiles))) if profiles.is_empty()
+    ));
+    assert_provision_readback_retries(clock, &mut context);
+}
+
+fn assert_provision_readback_retries(clock: &MockDriver, context: &mut Context<'_>) {
+    let mut baseline = Image::default();
+    let expected = load_identity(&mut Flash(&mut baseline)).unwrap();
+    for skip in [1, 2, 3] {
+        let mut image = Image {
+            read_fault: Some(ReadFault {
+                offset: IDENTITY_START,
+                skip,
+                // More failures than identity slots. Every attempt must keep its slot.
+                remaining: 33,
+                error: FlashStorageError::IoTimeout,
+            }),
+            ..Image::default()
+        };
+        let mut flash = Flash(&mut image);
+        {
+            let mut provisioning = pin!(identity::load_or_create(&mut flash));
+            for _ in 0..33 {
+                assert!(provisioning.as_mut().poll(context).is_pending());
+                clock.advance(Duration::from_secs(5));
+            }
+            let identity = match provisioning.as_mut().poll(context) {
+                Poll::Ready(result) => result.ok(),
+                Poll::Pending => None,
+            }
+            .unwrap();
+            assert_eq!(
+                identity.machine_private_key(),
+                expected.machine_private_key()
+            );
+        }
+        assert_eq!(image.bytes, baseline.bytes);
+        assert_eq!(image.power, baseline.power);
+    }
+}
+
+#[test]
 fn identity_retries_after_every_interrupted_programming_bit() {
     let mut complete = Image::default();
-    let _ = identity::load_or_create(&mut Flash(&mut complete)).unwrap();
+    let _ = load_identity(&mut Flash(&mut complete)).unwrap();
     let programmed_bits = usize::MAX - complete.power;
     for cut in 0..=programmed_bits {
         let mut image = Image {
@@ -201,13 +360,13 @@ fn identity_retries_after_every_interrupted_programming_bit() {
             ..Image::default()
         };
         assert!(matches!(
-            identity::load_or_create(&mut Flash(&mut image)),
+            load_identity(&mut Flash(&mut image)),
             Err(identity::Error::Flash)
         ));
         let was_committed = image.bytes == complete.bytes;
         let first_slot = image.bytes[IDENTITY_INDEX..IDENTITY_INDEX + 128].to_vec();
         image.power = if was_committed { 0 } else { usize::MAX };
-        let recovered = identity::load_or_create(&mut Flash(&mut image)).unwrap();
+        let recovered = load_identity(&mut Flash(&mut image)).unwrap();
         if first_slot.iter().any(|&byte| byte != u8::MAX) {
             assert_eq!(
                 image.bytes[IDENTITY_INDEX..IDENTITY_INDEX + 128],
@@ -216,7 +375,7 @@ fn identity_retries_after_every_interrupted_programming_bit() {
         }
         let persisted = image.bytes;
         image.power = 0;
-        let reboot = identity::load_or_create(&mut Flash(&mut image)).unwrap();
+        let reboot = load_identity(&mut Flash(&mut image)).unwrap();
         assert_eq!(
             reboot.machine_private_key(),
             recovered.machine_private_key()
@@ -231,17 +390,17 @@ fn identity_preserves_unknown_and_corrupt_contents() {
     unknown.bytes[IDENTITY_INDEX + SECTOR - 1] = 0xfe;
     let before = unknown.bytes;
     assert!(matches!(
-        identity::load_or_create(&mut Flash(&mut unknown)),
+        load_identity(&mut Flash(&mut unknown)),
         Err(identity::Error::Contents)
     ));
     assert_eq!(unknown.bytes, before);
 
     let mut corrupt = Image::default();
-    let _ = identity::load_or_create(&mut Flash(&mut corrupt)).unwrap();
+    let _ = load_identity(&mut Flash(&mut corrupt)).unwrap();
     corrupt.bytes[IDENTITY_INDEX + WORD] ^= 0x80;
     let before = corrupt.bytes;
     assert!(matches!(
-        identity::load_or_create(&mut Flash(&mut corrupt)),
+        load_identity(&mut Flash(&mut corrupt)),
         Err(identity::Error::Contents)
     ));
     assert_eq!(corrupt.bytes, before);
@@ -263,12 +422,12 @@ fn settings_reject_unknown_flash_layout_without_writes() {
         };
         let before = image.bytes;
         assert!(matches!(
-            identity::load_or_create(&mut Flash(&mut image)),
+            load_identity(&mut Flash(&mut image)),
             Err(identity::Error::Partition)
         ));
         assert!(matches!(
             Storage::new(Flash(&mut image)),
-            Err(storage::Error::Partition)
+            Err((_, storage::Error::Partition))
         ));
         assert_eq!(image.bytes, before);
     }

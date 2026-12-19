@@ -93,7 +93,8 @@ class StandbyPhaseTests(unittest.TestCase):
     def setUp(self):
         self.frames = {name: 32 for name in (
             *checker.DERP_FRAMES, *checker.WIFI_POLLS.values(), checker.SERVICE_POLL,
-            checker.WIFI_JOIN, checker.WIFI_STORAGE, checker.WIFI_SAVE,
+            checker.WIFI_JOIN, checker.WIFI_BOOT, checker.WIFI_STORAGE,
+            checker.IDENTITY_SCAN, checker.WIFI_SAVE,
             *(checker.DERP_PHASE + marker for marker in checker.DERP_PHASES.values()),
         )}
         self.calls = {checker.DERP_POLL: []}

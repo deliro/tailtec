@@ -1,4 +1,5 @@
-use esp_storage::FlashStorage;
+use embassy_time::{Duration, Timer};
+use esp_storage::{FlashStorage, FlashStorageError};
 
 // The direct-boot linker confines the image to the first 4 MiB. The USB
 // installer writes the layout marker into a separate sector after checking
@@ -15,20 +16,57 @@ pub const FLASH_END: u32 = 0x0080_0000;
 #[repr(C, align(4))]
 struct AlignedMarker([u8; MARKER.len()]);
 
-pub struct InvalidLayout;
+#[derive(Clone, Copy, Debug)]
+pub enum ReadError {
+    Transient,
+    Permanent,
+}
 
-pub fn validate(flash: &mut FlashStorage<'_>) -> Result<(), InvalidLayout> {
+impl From<FlashStorageError> for ReadError {
+    fn from(error: FlashStorageError) -> Self {
+        if matches!(
+            error,
+            FlashStorageError::IoError | FlashStorageError::IoTimeout
+        ) {
+            Self::Transient
+        } else {
+            Self::Permanent
+        }
+    }
+}
+
+pub enum LayoutError {
+    Invalid,
+    Read(ReadError),
+}
+
+pub fn validate(flash: &mut FlashStorage<'_>) -> Result<(), LayoutError> {
     if flash.capacity() != FLASH_CAPACITY {
-        return Err(InvalidLayout);
+        return Err(LayoutError::Invalid);
     }
     let mut marker = AlignedMarker([0; MARKER.len()]);
     flash
         .read_nor(MARKER_START, &mut marker.0)
-        .map_err(|_| InvalidLayout)?;
+        .map_err(|error| LayoutError::Read(error.into()))?;
     if marker.0 != MARKER {
-        return Err(InvalidLayout);
+        return Err(LayoutError::Invalid);
     }
     Ok(())
+}
+
+pub async fn retry_reads<S, T>(mut state: S, read: impl Fn(S) -> Result<T, S>) -> T {
+    const INITIAL_DELAY: Duration = Duration::from_millis(100);
+    const MAX_DELAY: Duration = Duration::from_secs(5);
+
+    let mut delay = INITIAL_DELAY;
+    loop {
+        match read(state) {
+            Ok(value) => return value,
+            Err(retry) => state = retry,
+        }
+        Timer::after(delay).await;
+        delay = delay.checked_mul(2).unwrap_or(MAX_DELAY).min(MAX_DELAY);
+    }
 }
 
 #[cfg(target_arch = "xtensa")]

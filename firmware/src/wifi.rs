@@ -38,6 +38,7 @@ use tailtec_core::{
 };
 use zeroize::Zeroizing;
 
+mod boot_storage;
 #[cfg(feature = "headless-xiao")]
 mod profile_order;
 mod retry;
@@ -535,20 +536,6 @@ async fn station_until_stable(
     }
 }
 
-#[inline(never)]
-fn load_station_storage(
-    mut flash: FlashStorage<'_>,
-) -> (
-    Option<identity::DeviceIdentity>,
-    Option<Storage<'_>>,
-    Option<Profiles>,
-) {
-    let identity = identity::load_or_create(&mut flash).ok();
-    let mut storage = Storage::new(flash).ok();
-    let profiles = storage.as_mut().and_then(|store| store.load().ok());
-    (identity, storage, profiles)
-}
-
 #[allow(
     clippy::large_futures,
     clippy::large_stack_frames,
@@ -566,7 +553,10 @@ async fn serve(
     #[cfg(not(feature = "headless-xiao"))] mac: [u8; 6],
     services: &Services,
 ) {
-    let (identity, mut storage, mut profiles) = load_station_storage(flash);
+    let (identity, mut storage, mut profiles) = {
+        let mut loading = pin!(boot_storage::load(flash));
+        poll_fn(|cx| poll_watch(loading.as_mut(), cx)).await
+    };
     let mut state = boot_state(profiles.as_ref(), services);
     let mut watch_mode = WatchMode::Autonomous;
     let mut autonomous = Autonomous::now();

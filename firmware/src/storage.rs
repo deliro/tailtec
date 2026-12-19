@@ -4,8 +4,8 @@ use esp_storage::FlashStorage;
 use heapless::{String, Vec};
 
 use crate::flash_layout::{
-    FLASH_END as PARTITION_END, PROFILES_SECOND_SECTOR as SECOND_SECTOR,
-    PROFILES_START as PARTITION_START, validate,
+    FLASH_END as PARTITION_END, LayoutError, PROFILES_SECOND_SECTOR as SECOND_SECTOR,
+    PROFILES_START as PARTITION_START, ReadError, validate,
 };
 
 const MAX_PROFILES: usize = 4;
@@ -89,6 +89,7 @@ impl Profiles {
 #[derive(Clone, Copy, Debug)]
 pub enum Error {
     Partition,
+    Read,
     Flash,
     Contents,
     Full,
@@ -155,11 +156,15 @@ impl Slot {
 }
 
 impl Storage<'_> {
-    pub fn new(mut flash: FlashStorage<'_>) -> Result<Storage<'_>, Error> {
-        validate(&mut flash).map_err(|_| Error::Partition)?;
-        Ok(Storage { flash })
+    pub fn new(mut flash: FlashStorage<'_>) -> Result<Storage<'_>, (FlashStorage<'_>, Error)> {
+        match validate(&mut flash) {
+            Ok(()) => Ok(Storage { flash }),
+            Err(LayoutError::Invalid) => Err((flash, Error::Partition)),
+            Err(LayoutError::Read(error)) => Err((flash, read_error(error))),
+        }
     }
 
+    #[inline(never)]
     pub fn load(&mut self) -> Result<Profiles, Error> {
         let (active, _, _) = self.slots()?;
         Ok(match active {
@@ -291,7 +296,7 @@ impl Storage<'_> {
         let mut record = Aligned([0; RECORD_BYTES]);
         self.flash
             .read_nor(start, &mut record.0)
-            .map_err(|_| Error::Flash)?;
+            .map_err(|error| read_error(error.into()))?;
         if !self.erased_tail(address(start, RECORD_BYTES)?, end)? {
             return Ok(Slot::Unknown);
         }
@@ -334,13 +339,20 @@ impl Storage<'_> {
             let bytes = buffer.0.get_mut(..count).ok_or(Error::Contents)?;
             self.flash
                 .read_nor(offset, bytes)
-                .map_err(|_| Error::Flash)?;
+                .map_err(|error| read_error(error.into()))?;
             if bytes.iter().any(|byte| *byte != u8::MAX) {
                 return Ok(false);
             }
             offset = address(offset, count)?;
         }
         Ok(true)
+    }
+}
+
+const fn read_error(error: ReadError) -> Error {
+    match error {
+        ReadError::Transient => Error::Read,
+        ReadError::Permanent => Error::Flash,
     }
 }
 
