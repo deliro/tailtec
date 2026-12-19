@@ -37,7 +37,7 @@ const PRIMARY_OVERLAY_TX_BYTES: usize = 24 * 1024;
 const CONCURRENT_PHYSICAL_BYTES: usize = 7 * 1024;
 const CONCURRENT_OVERLAY_BYTES: usize = 9 * 1024;
 const PEER_IDLE: Duration = Duration::from_secs(20);
-pub const SOCKS_PORT: u16 = 1080;
+pub use tailtec_core::socks5::PORT as SOCKS_PORT;
 pub const SOCKS_PEER_IDLE: &str = "SOCKS peer idle";
 
 #[derive(Clone, Copy)]

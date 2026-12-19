@@ -1,7 +1,10 @@
 use core::cell::{Cell, RefCell};
 
 use embassy_time::{Duration, Instant};
-use tailtec_core::netmap::{MapError, MapSnapshot, MapUpdate};
+use tailtec_core::{
+    netmap::{MapError, MapSnapshot, MapUpdate},
+    socks5::PORT as SOCKS_PORT,
+};
 
 pub const WATCHDOG: Duration = Duration::from_secs(120);
 
@@ -18,6 +21,8 @@ pub struct LiveMap {
     received_self: Cell<Option<Instant>>,
     control_key: Cell<Option<[u8; 32]>>,
     revision: Cell<u32>,
+    service_peers: Cell<Option<[u8; 32]>>,
+    service_generation: Cell<u32>,
 }
 
 impl LiveMap {
@@ -29,6 +34,8 @@ impl LiveMap {
             received_self: Cell::new(None),
             control_key: Cell::new(None),
             revision: Cell::new(0),
+            service_peers: Cell::new(None),
+            service_generation: Cell::new(0),
         }
     }
 
@@ -63,11 +70,17 @@ impl LiveMap {
         self.is_available().then(|| self.revision.get())
     }
 
+    pub fn service_generation(&self) -> Option<u32> {
+        (self.is_available() && self.service_peers.get().is_some())
+            .then(|| self.service_generation.get())
+    }
+
     pub fn start(&self) -> Result<(), &'static str> {
         self.valid_until.set(None);
         self.received_initial.set(None);
         self.received_self.set(None);
         self.control_key.set(None);
+        self.service_peers.set(None);
         let mut snapshot = self.snapshot.try_borrow_mut().map_err(|_| "map busy")?;
         *snapshot = MapSnapshot::new();
         Ok(())
@@ -181,6 +194,13 @@ impl LiveMap {
         }
         if has_self {
             self.received_self.set(Some(now));
+        }
+        let current_unix =
+            unix_secs.saturating_add(now.saturating_duration_since(received).as_secs());
+        let service_peers = snapshot.owner_tcp_standby_fingerprint(SOCKS_PORT, current_unix);
+        if self.service_peers.replace(service_peers) != service_peers {
+            self.service_generation
+                .set(self.service_generation.get().wrapping_add(1));
         }
         self.valid_until.set(Some(deadline));
         Ok(Some(deadline))

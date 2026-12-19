@@ -1,5 +1,7 @@
 use core::net::{IpAddr, Ipv4Addr};
 
+use sha2::{Digest, Sha256};
+
 use super::{Destination, IpPrefix, IpRange, MapSnapshot, Node, PublicKey};
 
 #[derive(Clone, Copy)]
@@ -141,6 +143,24 @@ impl MapSnapshot {
     ) -> impl Iterator<Item = Ipv4Addr> + '_ {
         self.owner_tcp_candidates(port, unix_seconds)
             .filter_map(|(address, online)| (online != Some(false)).then_some(address))
+    }
+
+    /// Fingerprint the eligible standby IPv4 addresses and their authenticated keys.
+    /// A peer list reordered by the controller produces the same fingerprint.
+    #[must_use]
+    pub fn owner_tcp_standby_fingerprint(&self, port: u16, unix_seconds: u64) -> Option<[u8; 32]> {
+        let mut addresses = heapless::Vec::<Ipv4Addr, 32>::new();
+        for address in self.owner_tcp_standby_peers(port, unix_seconds) {
+            addresses.push(address).ok()?;
+        }
+        addresses.sort_unstable();
+        let mut hash = Sha256::new();
+        for address in addresses {
+            let peer = self.peer_for_ipv4(address, unix_seconds)?;
+            hash.update(address.octets());
+            hash.update(peer.key);
+        }
+        Some(hash.finalize().into())
     }
 
     fn owner_tcp_candidates(

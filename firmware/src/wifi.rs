@@ -42,6 +42,7 @@ mod boot_storage;
 #[cfg(feature = "headless-xiao")]
 mod profile_order;
 mod retry;
+mod service_retry;
 
 use retry::StationAttemptError;
 #[cfg(feature = "headless-xiao")]
@@ -211,6 +212,7 @@ enum WatchEnd {
         network_failure: bool,
     },
     RefreshTime,
+    SwitchServiceProfile(usize),
 }
 
 struct Autonomous {
@@ -222,6 +224,7 @@ struct Autonomous {
     discovery: Option<Discovery>,
     prefer_tls: bool,
     failures: retry::Failures,
+    service_switch: service_retry::SwitchCooldown,
 }
 
 impl Autonomous {
@@ -234,6 +237,7 @@ impl Autonomous {
             discovery: None,
             prefer_tls: false,
             failures: retry::Failures::default(),
+            service_switch: service_retry::SwitchCooldown::default(),
         }
     }
 
@@ -507,7 +511,6 @@ async fn wait_station_down(stack: Stack<'_>) {
     select(stack.wait_link_down(), stack.wait_config_down()).await;
 }
 
-#[cfg(feature = "headless-xiao")]
 fn station_time() -> core::time::Duration {
     core::time::Duration::from_micros(Instant::now().as_micros())
 }
@@ -649,7 +652,10 @@ async fn serve(
                         services,
                         identity.as_ref(),
                         &mut autonomous,
-                        state,
+                        WatchStation {
+                            index,
+                            profile_count: station_profiles(profiles.as_ref()).count(),
+                        },
                     ));
                     let watch = poll_fn(|cx| poll_watch(watch.as_mut(), cx));
                     #[cfg(feature = "headless-xiao")]
@@ -679,6 +685,18 @@ async fn serve(
                         continue 'station;
                     }
                     WatchEnd::Input(command) => break 'connected command,
+                    WatchEnd::SwitchServiceProfile(profile_index) => {
+                        esp_println::println!("TAILTEC WIFI SWITCH AFTER ROUTE FAILURES");
+                        autonomous.service_switch =
+                            service_retry::SwitchCooldown::after_switch(station_time());
+                        autonomous.restart();
+                        state = State::Reconnecting(Retry {
+                            reason: Reconnect::Control,
+                            profile_index,
+                            at: Instant::now().saturating_add(RETRY_DELAY),
+                        });
+                        continue 'station;
+                    }
                     WatchEnd::Finished {
                         received_map,
                         retry_start,
@@ -1603,6 +1621,12 @@ async fn check_map(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct WatchStation {
+    index: usize,
+    profile_count: usize,
+}
+
 #[allow(
     clippy::large_futures,
     clippy::large_stack_frames,
@@ -1615,8 +1639,9 @@ async fn watch_map(
     services: &Services,
     identity: Option<&identity::DeviceIdentity>,
     autonomous: &mut Autonomous,
-    state: State,
+    station: WatchStation,
 ) -> WatchEnd {
+    let state = State::Connected(station.index);
     let automatic = matches!(mode, WatchMode::Autonomous);
     let request = if automatic {
         match select3(
@@ -1660,15 +1685,8 @@ async fn watch_map(
         &services.map,
         map_mode
     ));
-    let discovery = autonomous.discovery.as_ref().filter(|_| automatic);
     let mut peer = pin!(probe_peer(
-        stack,
-        identity,
-        services,
-        mode,
-        request,
-        discovery,
-        &mut autonomous.overlay_poll,
+        stack, identity, services, mode, request, autonomous, station,
     ));
     let result = select4(
         wait_station_down(stack),
@@ -1681,7 +1699,9 @@ async fn watch_map(
         &services.map,
         match &result {
             Either4::Third(Ok(Err(error))) => Some(retry::WatchFailure::Map(error)),
-            Either4::Fourth(Err(error)) => Some(retry::WatchFailure::Tunnel(error)),
+            Either4::Fourth(Err(PeerProbeError::Route(error))) => {
+                Some(retry::WatchFailure::Tunnel(error))
+            }
             _ => None,
         },
     );
@@ -1703,8 +1723,11 @@ async fn watch_map(
             }
             WatchEnd::Input(command)
         }
-        Either4::Third(Ok(Err(error))) | Either4::Fourth(Err(error)) => {
+        Either4::Third(Ok(Err(error))) | Either4::Fourth(Err(PeerProbeError::Route(error))) => {
             watch_error(services, mode, error, received_map, retry_start)
+        }
+        Either4::Fourth(Err(PeerProbeError::SwitchProfile(index))) => {
+            WatchEnd::SwitchServiceProfile(index)
         }
         Either4::Third(Err(_)) if automatic => WatchEnd::RefreshTime,
         Either4::Third(_) => {
@@ -1824,10 +1847,22 @@ async fn read_watch_request(
     })
 }
 
+enum PeerProbeError {
+    Route(&'static str),
+    SwitchProfile(usize),
+}
+
+impl From<&'static str> for PeerProbeError {
+    fn from(error: &'static str) -> Self {
+        Self::Route(error)
+    }
+}
+
 #[allow(
     clippy::large_futures,
     clippy::large_stack_frames,
-    reason = "One path runs at a time, with its bounded network buffers in the static main task."
+    clippy::too_many_lines,
+    reason = "Diagnostic and autonomous routes share their bounded buffers in the static task."
 )]
 async fn probe_peer(
     stack: Stack<'_>,
@@ -1835,9 +1870,9 @@ async fn probe_peer(
     services: &Services,
     mode: WatchMode,
     request: WatchRequest,
-    discovery: Option<&Discovery>,
-    overlay_poll: &mut RunnerPoll,
-) -> Result<(), &'static str> {
+    autonomous: &mut Autonomous,
+    station: WatchStation,
+) -> Result<(), PeerProbeError> {
     let live = &services.map;
     let WatchRequest {
         clock,
@@ -1848,12 +1883,28 @@ async fn probe_peer(
     while live.with_snapshot(|_| ()).is_none() {
         Timer::after_millis(100).await;
     }
-    let mut previous = None;
-    let mut fallback = None;
+    let mut sweep = service_retry::Sweep::default();
+    let discovery = autonomous
+        .discovery
+        .as_ref()
+        .filter(|_| matches!(mode, WatchMode::Autonomous));
     loop {
+        let mut selected_attempt = None;
         let (peer, path, service) = match mode {
             WatchMode::Autonomous => {
-                let (peer, path) = next_socks_peer(live, clock, previous, fallback).await;
+                let attempt = next_socks_attempt(
+                    live,
+                    clock,
+                    &mut sweep,
+                    &autonomous.service_switch,
+                    station,
+                )
+                .await?;
+                selected_attempt = Some(attempt);
+                let (peer, path) = match attempt.attempt {
+                    service_retry::Attempt::Direct(peer) => (peer, control::tunnel::Mode::Direct),
+                    service_retry::Attempt::Relay(peer) => (peer, control::tunnel::Mode::Derp),
+                };
                 (
                     peer,
                     path,
@@ -1863,7 +1914,8 @@ async fn probe_peer(
             WatchMode::Map => return pending().await,
             WatchMode::Direct => {
                 let peer = peer.ok_or("peer address")?;
-                return control::direct::probe(stack, clock.0, clock.1, identity, live, peer).await;
+                control::direct::probe(stack, clock.0, clock.1, identity, live, peer).await?;
+                return Ok(());
             }
             WatchMode::Derp => {
                 let peer = peer.ok_or("peer address")?;
@@ -1880,10 +1932,9 @@ async fn probe_peer(
             WatchMode::UdpRx => {
                 let peer = peer.ok_or("peer address")?;
                 let (port, token) = udp_rx.ok_or("UDP RX parameters")?;
-                return control::direct::probe_udp_rx(
-                    stack, identity, live, clock, peer, port, token,
-                )
-                .await;
+                control::direct::probe_udp_rx(stack, identity, live, clock, peer, port, token)
+                    .await?;
+                return Ok(());
             }
             WatchMode::TcpDirect(recovery) | WatchMode::TcpDerp(recovery) => {
                 let service = crate::tunnel_bench::Service::Echo { recovery };
@@ -1907,53 +1958,76 @@ async fn probe_peer(
             discovery,
             splice: services.splice,
         };
-        let result =
-            crate::tunnel_bench::probe(stack, identity, live, clock, peer, bench, overlay_poll)
-                .await;
-        if !matches!(mode, WatchMode::Autonomous) {
-            return result;
-        }
+        let result = crate::tunnel_bench::probe(
+            stack,
+            identity,
+            live,
+            clock,
+            peer,
+            bench,
+            &mut autonomous.overlay_poll,
+        )
+        .await;
+        let Some(attempt) = selected_attempt else {
+            return result.map_err(PeerProbeError::Route);
+        };
         if let Err(error) = result {
             esp_println::println!("TAILTEC AUTO SOCKS RETRY {}", error);
         }
-        if result == Err(control::derp::STANDBY_RECONNECT) {
-            // A completed direct transfer released the relay's TLS storage.
-            fallback = Some(peer);
-            Timer::after(RETRY_DELAY).await;
-        } else if matches!(path, control::tunnel::Mode::Direct) {
-            fallback = Some(peer);
-        } else {
-            previous = Some(peer);
-            fallback = None;
+        sweep.record(attempt, live.service_generation(), result);
+        if matches!(path, control::tunnel::Mode::Derp) {
             Timer::after(RETRY_DELAY).await;
         }
     }
 }
 
-async fn next_socks_peer(
+async fn next_socks_attempt(
     live: &LiveMap,
     clock: (u64, Instant),
-    previous: Option<Ipv4Addr>,
-    fallback: Option<Ipv4Addr>,
-) -> (Ipv4Addr, control::tunnel::Mode) {
-    use control::tunnel::Mode;
+    sweep: &mut service_retry::Sweep,
+    cooldown: &service_retry::SwitchCooldown,
+    station: WatchStation,
+) -> Result<service_retry::SelectedAttempt, PeerProbeError> {
+    use service_retry::Selection;
+
     loop {
         let now = control::direct::clock(clock.0, clock.1).unix_secs;
-        let selected = live.with_snapshot(|map| {
-            let peers = || map.owner_tcp_peers(SOCKS_PORT, now);
-            if let Some(peer) = fallback.filter(|peer| peers().any(|other| other == *peer)) {
-                return Some((peer, Mode::Derp));
+        let next = live.with_snapshot(|map| {
+            let generation = live.service_generation();
+            sweep.observe_generation(generation);
+            let standby = || map.owner_tcp_standby_peers(SOCKS_PORT, now);
+            let has_standby = standby().next().is_some();
+            let selection = if has_standby {
+                sweep.select(standby)
+            } else {
+                // Keep a listener available for peers that can wake and reconnect.
+                sweep.select(|| map.owner_tcp_peers(SOCKS_PORT, now))
+            };
+            if selection == Selection::Complete {
+                let outcome = sweep.outcome(standby());
+                if let Some(index) = cooldown.next_profile(
+                    outcome,
+                    station_time(),
+                    station.index,
+                    station.profile_count,
+                ) {
+                    return Err(PeerProbeError::SwitchProfile(index));
+                }
             }
-            let next = peers()
-                .filter(|peer| previous.is_none_or(|previous| *peer > previous))
-                .min()
-                .or_else(|| peers().min());
-            next.map(|peer| (peer, Mode::Direct))
+            let eligible_generation = if has_standby { generation } else { None };
+            Ok((selection, eligible_generation))
         });
-        if let Some(Some(route)) = selected {
-            return route;
+        match next {
+            Some(Ok((Selection::Try(attempt), eligible_generation))) => {
+                return Ok(service_retry::SelectedAttempt {
+                    attempt,
+                    eligible_generation,
+                });
+            }
+            Some(Err(error)) => return Err(error),
+            Some(Ok((Selection::Complete, _))) => *sweep = service_retry::Sweep::default(),
+            Some(Ok((Selection::NoPeer, _))) | None => Timer::after_millis(250).await,
         }
-        Timer::after_millis(250).await;
     }
 }
 

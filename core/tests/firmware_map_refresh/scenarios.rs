@@ -385,3 +385,45 @@ fn https_authentication_and_generic_handshake_errors_fail_closed() {
         );
     }
 }
+
+#[test]
+fn standby_generation_tracks_eligibility_and_the_current_key_at_each_address() {
+    let initial = full_with_self(r#","User":7"#)
+        .replace(r#""ID":2,"Key""#, r#""ID":2,"User":7,"Online":false,"Key""#);
+    let new_key = node_key_text(&[6; 32]).unwrap();
+    let new_identity = format!(r#"{{"PeersChangedPatch":[{{"NodeID":2,"Key":"{new_key}"}}]}}"#);
+    run(
+        [connect(
+            0,
+            &[0x88],
+            [
+                receive(1, &initial),
+                receive(2, r#"{"OnlineChange":{"2":true}}"#),
+                receive(3, KEEPALIVE),
+                receive(
+                    4,
+                    r#"{"PeersChangedPatch":[{"NodeID":2,"Endpoints":["192.0.2.1:1234"]}]}"#,
+                ),
+                receive(5, &new_identity),
+                receive(6, r#"{"OnlineChange":{"2":false}}"#),
+                receive(7, r#"{"OnlineChange":{"2":true}}"#),
+            ],
+        )],
+        |mut future, live| {
+            assert_eq!(advance(future.as_mut(), 1), Poll::Pending);
+            let offline = live.service_generation().unwrap();
+            assert_eq!(advance(future.as_mut(), 2), Poll::Pending);
+            let online = live.service_generation().unwrap();
+            assert_ne!(online, offline);
+            for at in [3, 4] {
+                assert_eq!(advance(future.as_mut(), at), Poll::Pending);
+                assert_eq!(live.service_generation(), Some(online));
+            }
+            assert_eq!(advance(future.as_mut(), 5), Poll::Pending);
+            let replaced = live.service_generation().unwrap();
+            assert_ne!(replaced, online);
+            assert_eq!(advance(future.as_mut(), 7), Poll::Pending);
+            assert_ne!(live.service_generation(), Some(replaced));
+        },
+    );
+}

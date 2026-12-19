@@ -4,6 +4,8 @@ use core::net::{Ipv4Addr, SocketAddrV4};
 
 use heapless::Vec;
 
+pub const PORT: u16 = 1080;
+
 const VERSION: u8 = 5;
 const REQUEST_HEADER_BYTES: usize = 4;
 const IPV4_REQUEST_BYTES: usize = 10;
