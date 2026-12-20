@@ -743,11 +743,13 @@ impl RelayProbe<'_> {
                         .activity
                         .is_some_and(|activity| !activity.has_clients()) =>
             {
-                let initiation = self
-                    .with_current(|peer, map, now| {
-                        peer.start_handshake(map, now, wire, &mut HardwareEntropy)
-                    })?
-                    .map_err(|_| "DERP handshake")?;
+                let initiation = match self.with_current(|peer, map, now| {
+                    peer.start_handshake(map, now, wire, &mut HardwareEntropy)
+                })? {
+                    Ok(initiation) => initiation,
+                    Err(error) if error.kem_workspace_unavailable() => None,
+                    Err(_) => return Err("DERP handshake"),
+                };
                 if let Some(initiation) = initiation {
                     if let Some(activity) = config.activity {
                         activity.packet();
@@ -792,10 +794,10 @@ impl RelayProbe<'_> {
         wire: &'output mut [u8],
     ) -> Result<PollOutput<'output>, &'static str> {
         let now = config.live.clock(config.time, super::clock);
-        config
+        let result = config
             .live
             .with_snapshot(|map| self.peer.poll(map, now, wire, &mut HardwareEntropy))
-            .ok_or("TCP tunnel map")?
-            .map_err(|_| "WireGuard timer")
+            .ok_or("TCP tunnel map")?;
+        tunnel::timer_output(result).map_err(|_| "WireGuard timer")
     }
 }

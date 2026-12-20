@@ -31,6 +31,8 @@ pub(crate) struct Timers {
     /// When we last sent *any* initiation (global once-per-Rekey-Timeout
     /// pacing; whitepaper §6.1).
     pub last_initiation_tx: Option<Ticks>,
+    /// Local workspace allocation backoff. Independent of on-wire pacing.
+    pub workspace_retry_at: Ticks,
     /// Traffic-limit rekey wanted (set on the send/receive paths, §6.2).
     pub rekey_due: bool,
     /// An initiator handshake just completed and nothing has been sent on
@@ -107,8 +109,10 @@ impl Timers {
     /// May another initiation be sent at `now`? Never more than one per
     /// Rekey-Timeout, under any circumstances (§6.1).
     pub fn initiation_allowed(&self, now: Ticks) -> bool {
-        self.last_initiation_tx
-            .is_none_or(|t| now.since(t) >= REKEY_TIMEOUT)
+        now >= self.workspace_retry_at
+            && self
+                .last_initiation_tx
+                .is_none_or(|t| now.since(t) >= REKEY_TIMEOUT)
     }
 
     /// Passive keepalive due (§6.5): we received data and sent nothing

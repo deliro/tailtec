@@ -1,6 +1,7 @@
 use super::{direct, identity, map, socks5, tunnel};
 
 use core::{
+    cell::Cell,
     future::Future,
     net::{IpAddr, Ipv4Addr, SocketAddrV4},
     pin::pin,
@@ -19,7 +20,7 @@ use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, MockDriver, with_timeout};
 use smoltcp::{
     phy::ChecksumCapabilities,
-    wire::{IpProtocol, Ipv4Packet, Ipv4Repr, UdpPacket, UdpRepr},
+    wire::{IpProtocol, Ipv4Packet, Ipv4Repr, TcpPacket, UdpPacket, UdpRepr},
 };
 use tailtec_core::{
     disco::{Channel, Discovery, Message},
@@ -282,7 +283,12 @@ impl Link<'_> {
         ));
     }
 
-    async fn forward(&mut self, mut client: TunnelPort<'_>, mut server: TunnelPort<'_>) -> ! {
+    async fn forward(
+        &mut self,
+        mut client: TunnelPort<'_>,
+        mut server: TunnelPort<'_>,
+        saw_workspace_retry: &Cell<bool>,
+    ) -> ! {
         self.client_syn(&client, &mut server).await;
         self.client_syn(&client, &mut server).await;
         MockDriver::get().advance(Duration::from_millis(100));
@@ -316,6 +322,37 @@ impl Link<'_> {
                     .receive(&self.server.peer, &mut server, plain)
                     .unwrap();
             } else {
+                if !saw_workspace_retry.get()
+                    && ip
+                        .get(20..)
+                        .and_then(|tcp| TcpPacket::new_checked(tcp).ok())
+                        .is_some_and(|tcp| !tcp.payload().is_empty())
+                {
+                    use tailtec_core::wireguard::Error::Protocol;
+                    use wireguard_sans_io::Error::{EntropyFailure, KemWorkspaceUnavailable};
+
+                    // Keep the same authenticated peer and policy through a map update.
+                    let local = self.server.map.node().unwrap();
+                    self.config
+                        .live
+                        .publish(MapUpdate::default(), &local.key, self.config.time)
+                        .unwrap();
+                    self.config.check(&self.server.peer).unwrap();
+
+                    // The timer unit test injects the allocation failures.
+                    // Exercise the caller's response with real TCP data queued.
+                    for error in [KemWorkspaceUnavailable; 2] {
+                        assert!(matches!(
+                            tunnel::timer_output(Err(Protocol(error))),
+                            Ok(PollOutput::Idle)
+                        ));
+                    }
+                    assert!(matches!(
+                        tunnel::timer_output(Err(Protocol(EntropyFailure))),
+                        Err(Protocol(EntropyFailure))
+                    ));
+                    saw_workspace_retry.set(true);
+                }
                 let Some(Encapsulated::Transport(wire)) = self
                     .config
                     .encode(&mut self.server.peer, ip, &mut self.server_scratch)
@@ -433,7 +470,8 @@ async fn scenario(mode: tunnel::Mode, capability_version: u32) {
     .unwrap();
     let services = join(endpoint(server, true, 0), endpoint(server, true, 0));
     let clients = join(endpoint(client, false, 17), endpoint(client, false, 29));
-    let tunnel = link.forward(client_port, server_port);
+    let saw_workspace_retry = Cell::new(false);
+    let tunnel = link.forward(client_port, server_port, &saw_workspace_retry);
     let network = join3(client_runner.run(), server_runner.run(), tunnel);
     let result = with_timeout(
         Duration::from_secs(5),
@@ -441,6 +479,7 @@ async fn scenario(mode: tunnel::Mode, capability_version: u32) {
     )
     .await;
     assert!(matches!(result, Ok(Either::First(_))));
+    assert!(saw_workspace_retry.get());
     verify_live_policy(config, &mut link.server.peer, &server_node.key);
     if matches!(mode, tunnel::Mode::Derp) {
         verify_standby_geometry(config, &link.server.peer).await;

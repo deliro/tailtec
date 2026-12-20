@@ -556,11 +556,11 @@ impl<'a> DirectProbe<'a> {
         wire: &mut [u8],
     ) -> Result<(), &'static str> {
         let now = self.now();
-        let timer = self
+        let result = self
             .map
             .with_snapshot(|map| self.peer.poll(map, now, wire, &mut self.entropy))
-            .ok_or("direct map")?
-            .map_err(|_| "direct timer")?;
+            .ok_or("direct map")?;
+        let timer = tunnel::timer_output(result).map_err(|_| "direct timer")?;
         match timer {
             PollOutput::Send(payload, _) => self.send(socket, payload, self.target).await,
             PollOutput::HandshakeExpired | PollOutput::SessionsExpired => Err("direct expired"),

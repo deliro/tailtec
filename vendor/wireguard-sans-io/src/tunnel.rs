@@ -23,8 +23,8 @@ use core::num::NonZeroU16;
 
 use crate::consts::{
     PADDING_MULTIPLE, REJECT_AFTER_MESSAGES, REJECT_AFTER_TIME, REKEY_AFTER_MESSAGES,
-    REKEY_AFTER_TIME, REKEY_AFTER_TIME_RECV, REKEY_TIMEOUT, REKEY_TIMEOUT_JITTER_MAX,
-    SESSION_DISCARD_TIME, TRANSPORT_OVERHEAD,
+    REKEY_AFTER_TIME, REKEY_AFTER_TIME_RECV, REKEY_ATTEMPT_TIME, REKEY_TIMEOUT,
+    REKEY_TIMEOUT_JITTER_MAX, SESSION_DISCARD_TIME, TRANSPORT_OVERHEAD,
 };
 use crate::cookie::{self, CookieJar, LastCookie, MacKeys};
 use crate::crypto::chacha20::{ChaChaImpl, Scalar};
@@ -109,6 +109,10 @@ pub enum Received<'a> {
     /// (whitepaper §6.6).
     CookieStored,
 }
+
+// A failed allocation can still incur expensive initiation setup. Bound the
+// frequency of those attempts without delaying keepalives or session expiry.
+const WORKSPACE_RETRY_NANOS: u64 = 1_000_000_000;
 
 /// Result of [`Tunnel::poll`].
 #[derive(Debug)]
@@ -499,7 +503,6 @@ impl<C: ChaChaImpl> Tunnel<C> {
             if !self.timers.initiation_allowed(now.ticks) {
                 return Err(Error::NotEstablished);
             }
-            self.timers.attempt_started = None;
             let n = self.send_initiation(now, out, rng, InitiationTrigger::User)?;
             let wire = out.get(..n).ok_or(Error::Internal)?;
             return Ok(Encapsulated::HandshakeInitiation(wire));
@@ -763,7 +766,7 @@ impl<C: ChaChaImpl> Tunnel<C> {
     ///
     /// # Errors
     /// [`Error::BufferTooSmall`] if the output buffer cannot hold an initiation,
-    /// [`Error::EntropyFailure`].
+    /// [`Error::EntropyFailure`] or [`Error::KemWorkspaceUnavailable`].
     pub fn poll<'a>(
         &mut self,
         now: Now,
@@ -800,9 +803,11 @@ impl<C: ChaChaImpl> Tunnel<C> {
                 self.timers.note_gave_up();
                 return Ok(PollOutput::HandshakeExpired);
             }
-            let n = self.send_initiation(now, out, rng, InitiationTrigger::Retransmit)?;
-            let wire = out.get(..n).ok_or(Error::Internal)?;
-            return Ok(PollOutput::Send(wire, SendReason::HandshakeRetransmit));
+            if t >= self.timers.workspace_retry_at {
+                let n = self.send_initiation(now, out, rng, InitiationTrigger::Retransmit)?;
+                let wire = out.get(..n).ok_or(Error::Internal)?;
+                return Ok(PollOutput::Send(wire, SendReason::HandshakeRetransmit));
+            }
         }
 
         // §6.2: traffic-limit rekey.
@@ -811,7 +816,6 @@ impl<C: ChaChaImpl> Tunnel<C> {
                 // A handshake is already running; the flag is satisfied.
                 self.timers.rekey_due = false;
             } else if self.timers.initiation_allowed(t) {
-                self.timers.attempt_started = None;
                 let n = self.send_initiation(now, out, rng, InitiationTrigger::Timer)?;
                 let wire = out.get(..n).ok_or(Error::Internal)?;
                 return Ok(PollOutput::Send(wire, SendReason::HandshakeInitiation));
@@ -824,7 +828,6 @@ impl<C: ChaChaImpl> Tunnel<C> {
             && self.timers.dead_peer_due(t)
             && self.timers.initiation_allowed(t)
         {
-            self.timers.attempt_started = None;
             let n = self.send_initiation(now, out, rng, InitiationTrigger::Timer)?;
             let wire = out.get(..n).ok_or(Error::Internal)?;
             return Ok(PollOutput::Send(wire, SendReason::HandshakeInitiation));
@@ -874,8 +877,6 @@ impl<C: ChaChaImpl> Tunnel<C> {
                 // peer reboots / NAT expiry), but after a failed attempt
                 // it backs off by one keepalive interval rather than
                 // hammering every Rekey-Timeout.
-                self.timers.gave_up = false;
-                self.timers.attempt_started = None;
                 let n = self.send_initiation(now, out, rng, InitiationTrigger::Timer)?;
                 let wire = out.get(..n).ok_or(Error::Internal)?;
                 return Ok(PollOutput::Send(wire, SendReason::HandshakeInitiation));
@@ -893,14 +894,20 @@ impl<C: ChaChaImpl> Tunnel<C> {
         let pacing_at = self
             .timers
             .last_initiation_tx
-            .map_or(Ticks::ZERO, |last| last.add_nanos(REKEY_TIMEOUT));
+            .map_or(Ticks::ZERO, |last| last.add_nanos(REKEY_TIMEOUT))
+            .max(self.timers.workspace_retry_at);
 
-        let immediate = (self.timers.rekey_due && self.inflight.is_none())
-            .then_some(pacing_at)
-            .or_else(|| self.timers.confirm_keepalive_due.then_some(Ticks::ZERO));
+        let rekey = (self.timers.rekey_due && self.inflight.is_none()).then_some(pacing_at);
+        let confirm = self.timers.confirm_keepalive_due.then_some(Ticks::ZERO);
 
         let retransmit = if self.inflight.is_some() {
-            self.timers.retransmit_at
+            self.timers.retransmit_at.map(|at| {
+                let retry = at.max(self.timers.workspace_retry_at);
+                // An in-flight attempt can still expire during local backoff.
+                self.timers.attempt_started.map_or(retry, |start| {
+                    retry.min(at.max(start.add_nanos(REKEY_ATTEMPT_TIME)))
+                })
+            })
         } else {
             None
         };
@@ -946,6 +953,7 @@ impl<C: ChaChaImpl> Tunnel<C> {
                         self.timers
                             .last_initiation_tx
                             .map_or(Ticks::ZERO, |last| last.add_nanos(interval_ns))
+                            .max(pacing_at)
                     } else {
                         pacing_at
                     })
@@ -955,7 +963,8 @@ impl<C: ChaChaImpl> Tunnel<C> {
         });
 
         [
-            immediate,
+            rekey,
+            confirm,
             retransmit,
             dead_peer,
             passive,
@@ -984,8 +993,6 @@ impl<C: ChaChaImpl> Tunnel<C> {
         if !self.timers.initiation_allowed(now.ticks) {
             return Err(Error::HandshakeRateLimited);
         }
-        self.timers.gave_up = false;
-        self.timers.attempt_started = None;
         let n = self.send_initiation(now, out, rng, InitiationTrigger::User)?;
         out.get(..n).ok_or(Error::Internal)
     }
@@ -1182,7 +1189,12 @@ impl<C: ChaChaImpl> Tunnel<C> {
             attempt,
             rng,
             out,
-        )?;
+        )
+        .inspect_err(|error| {
+            if *error == Error::KemWorkspaceUnavailable {
+                self.timers.workspace_retry_at = now.ticks.add_nanos(WORKSPACE_RETRY_NANOS);
+            }
+        })?;
         let len = self.constants.protocol.initiation_len();
         let msg = out.get_mut(..len).ok_or(Error::Internal)?;
         let mac1 = cookie::apply_macs(&self.mac_keys, self.cookie.as_ref(), now.ticks, msg)?;
@@ -1190,6 +1202,12 @@ impl<C: ChaChaImpl> Tunnel<C> {
         self.last_sent_tai64n = Some(timestamp);
         self.last_init_mac1 = Some(mac1);
         self.inflight = Some(inflight);
+        if trigger != InitiationTrigger::Retransmit {
+            // A failed replacement leaves the preceding attempt and its
+            // deadline intact. Only a transmitted initiation starts a new one.
+            self.timers.gave_up = false;
+            self.timers.attempt_started = None;
+        }
         self.timers.note_initiation_tx(now.ticks, jitter);
         self.stats.handshakes_initiated = self.stats.handshakes_initiated.saturating_add(1);
         Ok(len)
@@ -1642,6 +1660,11 @@ mod tests {
         );
         assert_eq!(a.stats().handshakes_initiated, 0);
         assert!(a.inflight.is_none());
+        assert_eq!(
+            a.initiate_handshake(now, &mut wa, &mut rng),
+            Err(Error::HandshakeRateLimited)
+        );
+        let now = Now::new(WORKSPACE_RETRY_NANOS, 1_700_000_001, 0);
         let init = a.initiate_handshake(now, &mut wa, &mut rng).unwrap();
 
         fail_next_allocation();
@@ -1671,6 +1694,134 @@ mod tests {
         assert!(a.inflight.is_some());
         assert!(matches!(
             a.decapsulate(now, &[], false, resp, &mut wa, &mut rng),
+            Ok(Received::HandshakeComplete)
+        ));
+    }
+
+    #[test]
+    fn failed_explicit_initiation_preserves_the_inflight_attempt_deadline() {
+        use crate::kem::fail_next_allocation;
+
+        let mut rng = DeterministicRng::new(0x7eb7);
+        let local = StaticSecret::generate(&mut rng).unwrap();
+        let remote = StaticSecret::generate(&mut rng).unwrap().public_key();
+        let mut tunnel = Tunnel::with_handshake_protocol(
+            Config::new(local, remote),
+            HandshakeProtocol::TailscaleHybrid,
+        )
+        .unwrap();
+        let at = |ticks| {
+            Now::new(
+                ticks,
+                1_700_000_000_u64.saturating_add(ticks / 1_000_000_000),
+                0,
+            )
+        };
+        let mut wire = [0u8; 2048];
+        tunnel
+            .initiate_handshake(at(0), &mut wire, &mut rng)
+            .unwrap();
+
+        // Start a replacement shortly before the old attempt expires. The
+        // allocation backoff extends beyond that pre-existing deadline.
+        let replacement = at(REKEY_ATTEMPT_TIME.saturating_sub(WORKSPACE_RETRY_NANOS / 2));
+        fail_next_allocation();
+        assert_eq!(
+            tunnel.initiate_handshake(replacement, &mut wire, &mut rng),
+            Err(Error::KemWorkspaceUnavailable)
+        );
+        assert_eq!(
+            tunnel.next_wake(),
+            Some(Ticks::from_nanos(REKEY_ATTEMPT_TIME))
+        );
+        assert!(matches!(
+            tunnel.poll(replacement, &mut wire, &mut FailingRng),
+            Ok(PollOutput::Idle)
+        ));
+        assert!(matches!(
+            tunnel.poll(at(REKEY_ATTEMPT_TIME), &mut wire, &mut FailingRng),
+            Ok(PollOutput::HandshakeExpired)
+        ));
+    }
+
+    #[test]
+    fn timer_retries_local_workspace_without_tearing_down_transport() {
+        use crate::kem::fail_next_allocation;
+
+        let mut rng = DeterministicRng::new(0x7eb7);
+        let a_key = StaticSecret::generate(&mut rng).unwrap();
+        let b_key = StaticSecret::generate(&mut rng).unwrap();
+        let (a_pub, b_pub) = (a_key.public_key(), b_key.public_key());
+        let protocol = HandshakeProtocol::TailscaleHybrid;
+        let mut a = Tunnel::with_handshake_protocol(Config::new(a_key, b_pub), protocol).unwrap();
+        let mut b = Tunnel::with_handshake_protocol(Config::new(b_key, a_pub), protocol).unwrap();
+        let at = |ticks| {
+            Now::new(
+                ticks,
+                1_700_000_000_u64.saturating_add(ticks / 1_000_000_000),
+                0,
+            )
+        };
+        let (mut wa, mut wb) = ([0u8; 2048], [0u8; 2048]);
+        let init = a.initiate_handshake(at(0), &mut wa, &mut rng).unwrap();
+        let Received::Reply(response) = b
+            .decapsulate(at(0), &[], false, init, &mut wb, &mut rng)
+            .unwrap()
+        else {
+            panic!("expected response");
+        };
+        assert!(matches!(
+            a.decapsulate(at(0), &[], false, response, &mut wa, &mut rng),
+            Ok(Received::HandshakeComplete)
+        ));
+
+        let rekey = Ticks::from_nanos(REKEY_AFTER_TIME);
+        for delay in [0, WORKSPACE_RETRY_NANOS] {
+            let when = rekey.add_nanos(delay);
+            let now = at(when.nanos());
+            let Encapsulated::Transport(data) = a
+                .encapsulate(now, b"still live", &mut wa, &mut rng)
+                .unwrap()
+            else {
+                panic!("existing session must carry data through retry");
+            };
+            assert!(matches!(
+                b.decapsulate(now, &[], false, data, &mut wb, &mut rng),
+                Ok(Received::Data(plain)) if plain.starts_with(b"still live")
+            ));
+            fail_next_allocation();
+            assert!(matches!(
+                a.poll(now, &mut wa, &mut rng),
+                Err(Error::KemWorkspaceUnavailable)
+            ));
+            assert!(a.is_established());
+            assert_eq!(a.next_wake(), Some(when.add_nanos(WORKSPACE_RETRY_NANOS)));
+            assert!(matches!(
+                a.poll(now, &mut wa, &mut FailingRng),
+                Ok(PollOutput::Idle)
+            ));
+        }
+
+        let now = at(rekey
+            .add_nanos(WORKSPACE_RETRY_NANOS.saturating_mul(2))
+            .nanos());
+        assert!(matches!(
+            a.poll(now, &mut wa, &mut FailingRng),
+            Err(Error::EntropyFailure)
+        ));
+        let PollOutput::Send(init, SendReason::HandshakeInitiation) =
+            a.poll(now, &mut wa, &mut rng).unwrap()
+        else {
+            panic!("workspace recovery must allow a new initiation");
+        };
+        let Received::Reply(response) = b
+            .decapsulate(now, &[], false, init, &mut wb, &mut rng)
+            .unwrap()
+        else {
+            panic!("expected response after workspace recovery");
+        };
+        assert!(matches!(
+            a.decapsulate(now, &[], false, response, &mut wa, &mut rng),
             Ok(Received::HandshakeComplete)
         ));
     }

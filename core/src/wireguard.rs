@@ -92,6 +92,15 @@ impl Error {
         )
     }
 
+    /// Temporary memory pressure prevented local handshake work.
+    #[must_use]
+    pub const fn kem_workspace_unavailable(&self) -> bool {
+        matches!(
+            self,
+            Self::Protocol(wireguard_sans_io::Error::KemWorkspaceUnavailable)
+        )
+    }
+
     /// The sender used a receiver index absent from the current session.
     #[must_use]
     pub const fn unknown_receiver_index(&self) -> bool {

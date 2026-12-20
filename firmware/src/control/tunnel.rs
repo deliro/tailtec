@@ -14,7 +14,7 @@ use tailtec_core::{
     map_poll::LocalNetworkInfo,
     netmap::MapSnapshot,
     virtual_ip::{Error as QueueError, TunnelPort},
-    wireguard::{Encapsulated, Now},
+    wireguard::{Encapsulated, Error as PeerError, Now, PollOutput},
 };
 
 #[cfg(feature = "xiao-tcp-stage-diagnostics")]
@@ -43,6 +43,19 @@ pub(super) fn allocate_scratch() -> Result<RouteScratch, &'static str> {
         .map_err(|_| "TCP tunnel wire memory")?;
     buffer.resize(MAX_DATAGRAM_BYTES, 0);
     Ok(buffer)
+}
+
+pub(super) fn timer_output(
+    result: Result<PollOutput<'_>, PeerError>,
+) -> Result<PollOutput<'_>, PeerError> {
+    match result {
+        Err(error) if error.kem_workspace_unavailable() => {
+            // The tunnel paces its retry and continues to enforce key deadlines.
+            esp_println::println!("TAILTEC WIREGUARD TIMER WORKSPACE RETRY");
+            Ok(PollOutput::Idle)
+        }
+        result => result,
+    }
 }
 
 pub const fn admin_port(activity: Option<&Activity>) -> Option<u16> {
@@ -350,7 +363,11 @@ impl Config<'_> {
                         Ok(Some(packet))
                     }
                     // Treat the dropped packet as link loss while the peer rekeys.
-                    Err(error) if error.awaiting_handshake() => Ok(None),
+                    Err(error)
+                        if error.awaiting_handshake() || error.kem_workspace_unavailable() =>
+                    {
+                        Ok(None)
+                    }
                     Err(_) => Err("TCP tunnel encode"),
                 }
             })
