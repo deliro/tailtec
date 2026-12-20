@@ -22,9 +22,9 @@ use core::marker::PhantomData;
 use core::num::NonZeroU16;
 
 use crate::consts::{
-    HANDSHAKE_INITIATION_LEN, HANDSHAKE_RESPONSE_LEN, PADDING_MULTIPLE, REJECT_AFTER_MESSAGES,
-    REJECT_AFTER_TIME, REKEY_AFTER_MESSAGES, REKEY_AFTER_TIME, REKEY_AFTER_TIME_RECV,
-    REKEY_TIMEOUT, REKEY_TIMEOUT_JITTER_MAX, SESSION_DISCARD_TIME, TRANSPORT_OVERHEAD,
+    PADDING_MULTIPLE, REJECT_AFTER_MESSAGES, REJECT_AFTER_TIME, REKEY_AFTER_MESSAGES,
+    REKEY_AFTER_TIME, REKEY_AFTER_TIME_RECV, REKEY_TIMEOUT, REKEY_TIMEOUT_JITTER_MAX,
+    SESSION_DISCARD_TIME, TRANSPORT_OVERHEAD,
 };
 use crate::cookie::{self, CookieJar, LastCookie, MacKeys};
 use crate::crypto::chacha20::{ChaChaImpl, Scalar};
@@ -33,8 +33,8 @@ use crate::crypto::{aead, ct};
 use crate::entropy::EntropySource;
 use crate::error::Error;
 use crate::keys::{PresharedKey, PublicKey, StaticSecret};
-use crate::message::{self, Packet, TransportData};
-use crate::noise::{self, HandshakeConstants, InFlightInitiation};
+use crate::message::{self, HandshakeAttempt, Packet, TransportData};
+use crate::noise::{self, HandshakeConstants, HandshakeProtocol, InFlightInitiation};
 use crate::session::Session;
 use crate::time::{Now, Tai64N, Ticks};
 use crate::timers::Timers;
@@ -195,6 +195,13 @@ enum Slot {
     Next,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InitiationTrigger {
+    User,
+    Timer,
+    Retransmit,
+}
+
 /// `DH(S_priv_local, S_pub_peer)`: never changes for the life of a
 /// `Tunnel`, computed once at construction. Wiped on drop.
 struct StaticStaticSecret([u8; 32]);
@@ -209,17 +216,17 @@ impl Drop for StaticStaticSecret {
 ///
 /// # Buffers
 ///
-/// All output buffers are caller-provided. `encapsulate` needs
-/// `max(148, transport_datagram_len(payload.len()))` bytes; `decapsulate`
-/// needs `max(92, datagram.len() − 32)`; `poll` needs at least 148.
+/// All output buffers are caller-provided. Allow space for both transport
+/// and handshake output. The handshake sizes are 148 and 92 bytes for
+/// a standard initiation and response, and 1348 and 1196 bytes for a
+/// Tailscale hybrid initiation and response.
 /// [`transport_datagram_len`] does the padding arithmetic.
 ///
 /// # ChaCha20 backend
 ///
 /// The type parameter `C` selects the ChaCha20 keystream backend used
 /// for transport AEAD. The default is [`Scalar`], the in-tree safe-Rust
-/// implementation, so the core stays `#![forbid(unsafe_code)]` and
-/// dependency-free; embedders that want SIMD instantiate
+/// implementation. Embedders that want SIMD instantiate
 /// `Tunnel<wireguard_chacha_simd::Best>` via [`Tunnel::with_backend`].
 /// Only the bulk transport keystream is pluggable — handshake and
 /// Poly1305 always use the scalar paths — and the wire format
@@ -363,17 +370,26 @@ pub const fn transport_datagram_len(payload_len: usize) -> usize {
 }
 
 impl Tunnel<Scalar> {
-    /// Build a tunnel using the safe-Rust [`Scalar`] ChaCha20 backend.
+    /// Build a standard WireGuard tunnel with the [`Scalar`] ChaCha20 backend.
     ///
-    /// This is the constructor existing callers want: the core crate is
-    /// `#![forbid(unsafe_code)]` and dependency-free, and `Scalar` is the
-    /// only backend it ships. For a SIMD backend, use
+    /// For a SIMD backend, use
     /// [`Tunnel::with_backend`] with a type from `wireguard-chacha-simd`.
     ///
     /// # Errors
     /// As [`Tunnel::with_backend`].
     pub fn new(config: Config) -> Result<Self, Error> {
         Self::with_backend(config)
+    }
+
+    /// Build a scalar tunnel with the protocol selected for this peer.
+    ///
+    /// # Errors
+    /// As for [`Self::new`].
+    pub fn with_handshake_protocol(
+        config: Config,
+        protocol: HandshakeProtocol,
+    ) -> Result<Self, Error> {
+        Self::with_backend_and_handshake_protocol(config, protocol)
     }
 }
 
@@ -391,6 +407,17 @@ impl<C: ChaChaImpl> Tunnel<C> {
     /// mix-up the protocol cannot work with — rejected here rather than on
     /// the first `encapsulate`).
     pub fn with_backend(config: Config) -> Result<Self, Error> {
+        Self::with_backend_and_handshake_protocol(config, HandshakeProtocol::WireGuard)
+    }
+
+    /// Build a tunnel with an explicit ChaCha backend and peer handshake protocol.
+    ///
+    /// # Errors
+    /// As for [`Self::with_backend`].
+    pub fn with_backend_and_handshake_protocol(
+        config: Config,
+        protocol: HandshakeProtocol,
+    ) -> Result<Self, Error> {
         let Config {
             local_static,
             peer_public,
@@ -418,7 +445,7 @@ impl<C: ChaChaImpl> Tunnel<C> {
             psk,
             persistent_keepalive,
             mtu,
-            constants: HandshakeConstants::new(),
+            constants: HandshakeConstants::new(protocol),
             mac_keys,
             precomputed_ss,
             inflight: None,
@@ -473,7 +500,7 @@ impl<C: ChaChaImpl> Tunnel<C> {
                 return Err(Error::NotEstablished);
             }
             self.timers.attempt_started = None;
-            let n = self.send_initiation(now, out, rng, false)?;
+            let n = self.send_initiation(now, out, rng, InitiationTrigger::User)?;
             let wire = out.get(..n).ok_or(Error::Internal)?;
             return Ok(Encapsulated::HandshakeInitiation(wire));
         }
@@ -565,8 +592,17 @@ impl<C: ChaChaImpl> Tunnel<C> {
         rng: &mut dyn EntropySource,
     ) -> Result<Received<'a>, Error> {
         let now = self.clamp_now(now);
-        match message::parse(datagram) {
-            Ok(Packet::HandshakeInitiation(m)) => {
+        let protocol = self.constants.protocol;
+        let packet = match protocol {
+            HandshakeProtocol::WireGuard => message::parse(datagram)?,
+            HandshakeProtocol::TailscaleHybrid => message::parse_tailscale(datagram)?,
+        };
+        let hybrid = protocol == HandshakeProtocol::TailscaleHybrid;
+        match packet {
+            Packet::HandshakeInitiation(m) => {
+                if m.encrypted_kem.is_some() != hybrid {
+                    return Err(Error::InvalidPacket);
+                }
                 if !cookie::verify_mac1(&self.mac_keys, m.alpha, m.mac1) {
                     self.stats.mac1_failures = self.stats.mac1_failures.saturating_add(1);
                     return Err(Error::InvalidMac1);
@@ -615,9 +651,10 @@ impl<C: ChaChaImpl> Tunnel<C> {
                 }
                 let local_index = self.fresh_index(rng)?;
                 let eph = rng.gen32().map_err(|_| Error::EntropyFailure)?;
-                let keys = noise::create_response(&consumed, &self.psk, local_index, eph, out)?;
+                let keys =
+                    noise::create_response(&consumed, &self.psk, local_index, eph, rng, out)?;
                 let msg = out
-                    .get_mut(..HANDSHAKE_RESPONSE_LEN)
+                    .get_mut(..protocol.response_len())
                     .ok_or(Error::Internal)?;
                 let mac1 =
                     cookie::apply_macs(&self.mac_keys, self.cookie.as_ref(), now.ticks, msg)?;
@@ -626,10 +663,13 @@ impl<C: ChaChaImpl> Tunnel<C> {
                 self.greatest_timestamp = Some(consumed.timestamp);
                 self.next = Some(Session::new(keys, now.ticks));
                 self.stats.handshakes_responded = self.stats.handshakes_responded.saturating_add(1);
-                let wire = out.get(..HANDSHAKE_RESPONSE_LEN).ok_or(Error::Internal)?;
+                let wire = out.get(..protocol.response_len()).ok_or(Error::Internal)?;
                 Ok(Received::Reply(wire))
             }
-            Ok(Packet::HandshakeResponse(m)) => {
+            Packet::HandshakeResponse(m) => {
+                if m.encrypted_kem.is_some() != hybrid {
+                    return Err(Error::InvalidPacket);
+                }
                 // Cheap mac1 first (consistent with the initiation path),
                 // then the index match — avoids a sub-µs timing probe of
                 // the in-flight index.
@@ -676,7 +716,7 @@ impl<C: ChaChaImpl> Tunnel<C> {
                 self.stats.last_handshake_at = Some(now.ticks);
                 Ok(Received::HandshakeComplete)
             }
-            Ok(Packet::CookieReply(m)) => {
+            Packet::CookieReply(m) => {
                 let known = self
                     .inflight
                     .as_ref()
@@ -709,8 +749,7 @@ impl<C: ChaChaImpl> Tunnel<C> {
                 self.stats.cookies_received = self.stats.cookies_received.saturating_add(1);
                 Ok(Received::CookieStored)
             }
-            Ok(Packet::TransportData(m)) => self.handle_transport(now, &m, out),
-            Err(e) => Err(e),
+            Packet::TransportData(m) => self.handle_transport(now, &m, out),
         }
     }
 
@@ -720,7 +759,7 @@ impl<C: ChaChaImpl> Tunnel<C> {
     /// loop until [`PollOutput::Idle`].
     ///
     /// # Errors
-    /// [`Error::BufferTooSmall`] (need ≥ 148 bytes),
+    /// [`Error::BufferTooSmall`] if the output buffer cannot hold an initiation,
     /// [`Error::EntropyFailure`].
     pub fn poll<'a>(
         &mut self,
@@ -758,7 +797,7 @@ impl<C: ChaChaImpl> Tunnel<C> {
                 self.timers.note_gave_up();
                 return Ok(PollOutput::HandshakeExpired);
             }
-            let n = self.send_initiation(now, out, rng, true)?;
+            let n = self.send_initiation(now, out, rng, InitiationTrigger::Retransmit)?;
             let wire = out.get(..n).ok_or(Error::Internal)?;
             return Ok(PollOutput::Send(wire, SendReason::HandshakeRetransmit));
         }
@@ -770,7 +809,7 @@ impl<C: ChaChaImpl> Tunnel<C> {
                 self.timers.rekey_due = false;
             } else if self.timers.initiation_allowed(t) {
                 self.timers.attempt_started = None;
-                let n = self.send_initiation(now, out, rng, true)?;
+                let n = self.send_initiation(now, out, rng, InitiationTrigger::Timer)?;
                 let wire = out.get(..n).ok_or(Error::Internal)?;
                 return Ok(PollOutput::Send(wire, SendReason::HandshakeInitiation));
             }
@@ -783,7 +822,7 @@ impl<C: ChaChaImpl> Tunnel<C> {
             && self.timers.initiation_allowed(t)
         {
             self.timers.attempt_started = None;
-            let n = self.send_initiation(now, out, rng, true)?;
+            let n = self.send_initiation(now, out, rng, InitiationTrigger::Timer)?;
             let wire = out.get(..n).ok_or(Error::Internal)?;
             return Ok(PollOutput::Send(wire, SendReason::HandshakeInitiation));
         }
@@ -834,7 +873,7 @@ impl<C: ChaChaImpl> Tunnel<C> {
                 // hammering every Rekey-Timeout.
                 self.timers.gave_up = false;
                 self.timers.attempt_started = None;
-                let n = self.send_initiation(now, out, rng, true)?;
+                let n = self.send_initiation(now, out, rng, InitiationTrigger::Timer)?;
                 let wire = out.get(..n).ok_or(Error::Internal)?;
                 return Ok(PollOutput::Send(wire, SendReason::HandshakeInitiation));
             }
@@ -944,7 +983,7 @@ impl<C: ChaChaImpl> Tunnel<C> {
         }
         self.timers.gave_up = false;
         self.timers.attempt_started = None;
-        let n = self.send_initiation(now, out, rng, false)?;
+        let n = self.send_initiation(now, out, rng, InitiationTrigger::User)?;
         out.get(..n).ok_or(Error::Internal)
     }
 
@@ -1098,14 +1137,14 @@ impl<C: ChaChaImpl> Tunnel<C> {
         now: Now,
         out: &mut [u8],
         rng: &mut dyn EntropySource,
-        timer_driven: bool,
+        trigger: InitiationTrigger,
     ) -> Result<usize, Error> {
         let local_index = self.fresh_index(rng)?;
         let eph = rng.gen32().map_err(|_| Error::EntropyFailure)?;
         // §6.1 jitter (≤ 333 ms, timer-driven only). Drawn — and on
         // failure degraded to 0 — *before* any state is committed, so an
         // entropy hiccup here can never strand a phantom `inflight`.
-        let jitter = if timer_driven {
+        let jitter = if trigger != InitiationTrigger::User {
             let mut j = [0u8; 8];
             match rng.fill(&mut j) {
                 Ok(()) => u64::from_le_bytes(j)
@@ -1125,6 +1164,10 @@ impl<C: ChaChaImpl> Tunnel<C> {
             Some(last) if now.tai64n() <= last => last.tick(),
             _ => now.tai64n(),
         };
+        let attempt = match trigger {
+            InitiationTrigger::Retransmit => HandshakeAttempt::Retry,
+            InitiationTrigger::User | InitiationTrigger::Timer => HandshakeAttempt::Initial,
+        };
         let inflight = noise::create_initiation(
             &self.constants,
             &self.local_public,
@@ -1133,11 +1176,12 @@ impl<C: ChaChaImpl> Tunnel<C> {
             local_index,
             eph,
             timestamp,
+            attempt,
+            rng,
             out,
         )?;
-        let msg = out
-            .get_mut(..HANDSHAKE_INITIATION_LEN)
-            .ok_or(Error::Internal)?;
+        let len = self.constants.protocol.initiation_len();
+        let msg = out.get_mut(..len).ok_or(Error::Internal)?;
         let mac1 = cookie::apply_macs(&self.mac_keys, self.cookie.as_ref(), now.ticks, msg)?;
         // Commit: nothing below can fail.
         self.last_sent_tai64n = Some(timestamp);
@@ -1145,7 +1189,7 @@ impl<C: ChaChaImpl> Tunnel<C> {
         self.inflight = Some(inflight);
         self.timers.note_initiation_tx(now.ticks, jitter);
         self.stats.handshakes_initiated = self.stats.handshakes_initiated.saturating_add(1);
-        Ok(HANDSHAKE_INITIATION_LEN)
+        Ok(len)
     }
 
     /// Encrypt an empty payload on the current session.

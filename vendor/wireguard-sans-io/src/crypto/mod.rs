@@ -1,6 +1,6 @@
 //! In-tree cryptographic primitives.
 //!
-//! Everything WireGuard needs — BLAKE2s (plain, keyed, HMAC, and the HKDF
+//! Primitives for standard WireGuard — BLAKE2s (plain, keyed, HMAC, and the HKDF
 //! chain), ChaCha20, Poly1305, the ChaCha20-Poly1305 and
 //! XChaCha20-Poly1305 AEADs, and X25519 — implemented in safe, panic-free,
 //! allocation-free Rust with no dependencies.

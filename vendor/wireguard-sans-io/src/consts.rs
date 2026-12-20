@@ -67,10 +67,10 @@ pub const HYBRID_HANDSHAKE_INITIATION_LEN: usize = HANDSHAKE_INITIATION_LEN + EN
 /// Wire size of a Tailscale hybrid response (type 2).
 pub const HYBRID_HANDSHAKE_RESPONSE_LEN: usize =
     HANDSHAKE_RESPONSE_LEN + ENCRYPTED_KEM_CIPHERTEXT_LEN;
-/// ML-KEM-768 encapsulation key plus the Noise AEAD tag.
-pub(crate) const ENCRYPTED_KEM_KEY_LEN: usize = 1184 + 16;
-/// ML-KEM-768 ciphertext plus the Noise AEAD tag.
-pub(crate) const ENCRYPTED_KEM_CIPHERTEXT_LEN: usize = 1088 + 16;
+pub(crate) const KEM_KEY_LEN: usize = 1184;
+pub(crate) const KEM_CIPHERTEXT_LEN: usize = 1088;
+pub(crate) const ENCRYPTED_KEM_KEY_LEN: usize = KEM_KEY_LEN + 16;
+pub(crate) const ENCRYPTED_KEM_CIPHERTEXT_LEN: usize = KEM_CIPHERTEXT_LEN + 16;
 /// Wire size of a cookie reply message (type 3).
 pub const COOKIE_REPLY_LEN: usize = 64;
 /// Bytes of overhead on a transport message (type 4): 16 bytes of header

@@ -77,9 +77,9 @@ pub enum Error {
     /// environment error; the operation was aborted, no message was
     /// produced.
     EntropyFailure,
-    /// A Diffie-Hellman operation involved a low-order/invalid public key
-    /// (the shared secret would be all-zero). Attacker-triggerable on the
-    /// receive path; a configuration error on the send path.
+    /// An X25519 public key produced an all-zero shared secret, or an
+    /// ML-KEM public key failed decoding. Attacker-triggerable on the
+    /// receive path and a configuration error on the send path.
     InvalidPublicKey,
     /// An internal invariant did not hold. This is a defensive replacement
     /// for `panic!`: it should never be observed, and observing it
@@ -104,7 +104,7 @@ impl fmt::Display for Error {
             Self::InvalidCookie => "cookie reply failed authentication",
             Self::HandshakeRateLimited => "initiation rate limited to one per REKEY_TIMEOUT",
             Self::EntropyFailure => "entropy source failed",
-            Self::InvalidPublicKey => "Diffie-Hellman result was the all-zero point",
+            Self::InvalidPublicKey => "invalid handshake public key",
             Self::Internal => "internal invariant violated (bug in wireguard-sans-io)",
         };
         f.write_str(msg)

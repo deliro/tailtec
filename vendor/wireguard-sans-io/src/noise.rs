@@ -1,5 +1,4 @@
-//! The Noise IKpsk2 handshake, exactly as laid out in whitepaper
-//! §5.4.2–§5.4.5.
+//! Noise IKpsk2 (§5.4.2–§5.4.5) and Tailscale Noise IKhfs+psk2.
 //!
 //! This module is pure key-schedule mechanics: it neither checks macs
 //! (that is [`crate::cookie`]'s job, done *before* any function here runs)
@@ -9,13 +8,51 @@
 //! Diffie-Hellman (`ss`) never runs against an unverified static key and
 //! can use the once-per-tunnel precomputed value. Every byte
 //! of intermediate secret state is wiped when the value is dropped.
+//!
+//! The hybrid transcript follows Tailscale's WireGuard implementation
+//! pinned by v1.106.5 (wireguard-go revision 5d2f71d36889).
 
-use crate::Error;
-use crate::consts::{CONSTRUCTION, HANDSHAKE_INITIATION_LEN, HANDSHAKE_RESPONSE_LEN, IDENTIFIER};
+use crate::consts::{
+    CONSTRUCTION, ENCRYPTED_KEM_CIPHERTEXT_LEN, ENCRYPTED_KEM_KEY_LEN, HANDSHAKE_INITIATION_LEN,
+    HANDSHAKE_RESPONSE_LEN, HYBRID_HANDSHAKE_INITIATION_LEN, HYBRID_HANDSHAKE_RESPONSE_LEN,
+    IDENTIFIER, KEM_CIPHERTEXT_LEN, KEM_KEY_LEN,
+};
 use crate::crypto::{aead, blake2s, ct, kdf, x25519};
+use crate::kem::{self, EncapsulationKeyBytes, EphemeralKem};
 use crate::keys::{PresharedKey, PublicKey, StaticSecret};
-use crate::message::{self, HandshakeInitiation, HandshakeResponse};
+use crate::message::{self, HandshakeAttempt, HandshakeInitiation, HandshakeResponse};
 use crate::time::Tai64N;
+use crate::{EntropySource, Error};
+
+const HYBRID_CONSTRUCTION: &[u8] = b"Noise_IKhfs+psk2_25519+MLKEM768_ChaChaPoly_BLAKE2s";
+
+/// Handshake protocol for a configured peer.
+///
+/// The application selects this from trusted peer configuration when
+/// constructing the tunnel. It must keep that selection for its lifetime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandshakeProtocol {
+    /// Standard WireGuard Noise IKpsk2.
+    WireGuard,
+    /// Tailscale WireGuard with ephemeral ML-KEM-768 (Noise IKhfs+psk2).
+    TailscaleHybrid,
+}
+
+impl HandshakeProtocol {
+    pub(crate) const fn initiation_len(self) -> usize {
+        match self {
+            Self::WireGuard => HANDSHAKE_INITIATION_LEN,
+            Self::TailscaleHybrid => HYBRID_HANDSHAKE_INITIATION_LEN,
+        }
+    }
+
+    pub(crate) const fn response_len(self) -> usize {
+        match self {
+            Self::WireGuard => HANDSHAKE_RESPONSE_LEN,
+            Self::TailscaleHybrid => HYBRID_HANDSHAKE_RESPONSE_LEN,
+        }
+    }
+}
 
 /// A stack-held 32-byte secret that wipes itself on drop, so every early
 /// `?`-return below honours the module's wipe contract without explicit
@@ -53,13 +90,18 @@ impl Drop for Secret {
 pub(crate) struct HandshakeConstants {
     pub ck0: [u8; 32],
     pub h0: [u8; 32],
+    pub protocol: HandshakeProtocol,
 }
 
 impl HandshakeConstants {
-    pub(crate) fn new() -> Self {
-        let ck0 = blake2s::hash(&[CONSTRUCTION]);
+    pub(crate) fn new(protocol: HandshakeProtocol) -> Self {
+        let construction = match protocol {
+            HandshakeProtocol::WireGuard => CONSTRUCTION.as_slice(),
+            HandshakeProtocol::TailscaleHybrid => HYBRID_CONSTRUCTION,
+        };
+        let ck0 = blake2s::hash(&[construction]);
         let h0 = blake2s::hash(&[&ck0, IDENTIFIER]);
-        Self { ck0, h0 }
+        Self { ck0, h0, protocol }
     }
 }
 
@@ -76,6 +118,7 @@ pub(crate) struct InFlightInitiation {
     eph_secret: [u8; 32],
     chain: [u8; 32],
     hash: [u8; 32],
+    kem: Option<EphemeralKem>,
 }
 
 impl Drop for InFlightInitiation {
@@ -139,10 +182,12 @@ pub(crate) fn create_initiation(
     local_index: u32,
     eph_secret_raw: [u8; 32],
     timestamp: Tai64N,
+    attempt: HandshakeAttempt,
+    rng: &mut dyn EntropySource,
     out: &mut [u8],
 ) -> Result<InFlightInitiation, Error> {
     // Check buffer up front so we never compute secrets we then discard.
-    if out.len() < HANDSHAKE_INITIATION_LEN {
+    if out.len() < constants.protocol.initiation_len() {
         return Err(Error::BufferTooSmall);
     }
 
@@ -161,10 +206,30 @@ pub(crate) fn create_initiation(
     ck.set(ck_next);
     drop(es);
     let k = Secret::new(k);
+
+    // Tailscale encrypts the ephemeral KEM public key before the static
+    // X25519 public key. Both use the es key with distinct Noise nonces.
+    let mut encrypted_kem = [0u8; ENCRYPTED_KEM_KEY_LEN];
+    let kem = match constants.protocol {
+        HandshakeProtocol::WireGuard => None,
+        HandshakeProtocol::TailscaleHybrid => {
+            let kem = EphemeralKem::generate(rng)?;
+            let encoded = kem.encapsulation_key()?;
+            aead::seal(
+                &k,
+                &aead::nonce_from_counter(0),
+                &h,
+                &encoded,
+                &mut encrypted_kem,
+            )?;
+            mix_hash(&mut h, &encrypted_kem);
+            Some(kem)
+        }
+    };
     let mut encrypted_static = [0u8; 48];
     aead::seal(
         &k,
-        &aead::nonce_from_counter(0),
+        &aead::nonce_from_counter(u64::from(kem.is_some())),
         &h,
         local_public.as_bytes(),
         &mut encrypted_static,
@@ -187,12 +252,13 @@ pub(crate) fn create_initiation(
     drop(k);
     mix_hash(&mut h, &encrypted_timestamp);
 
-    message::build_initiation(
+    message::build_initiation_with_kem(
         out,
         local_index,
         &eph_public,
         &encrypted_static,
         &encrypted_timestamp,
+        kem.as_ref().map(|_| (attempt, &encrypted_kem)),
     )?;
 
     Ok(InFlightInitiation {
@@ -200,6 +266,7 @@ pub(crate) fn create_initiation(
         eph_secret: eph_secret.take(),
         chain: ck.take(),
         hash: h,
+        kem,
     })
 }
 
@@ -218,6 +285,7 @@ pub(crate) struct ConsumedInitiation {
     eph_public: [u8; 32],
     chain: [u8; 32],
     hash: [u8; 32],
+    kem: Option<(HandshakeAttempt, EncapsulationKeyBytes)>,
 }
 
 impl Drop for ConsumedInitiation {
@@ -258,6 +326,9 @@ pub(crate) fn consume_initiation(
     precomputed_ss: &[u8; 32],
     msg: &HandshakeInitiation<'_>,
 ) -> Result<ConsumedInitiation, Error> {
+    if (constants.protocol == HandshakeProtocol::TailscaleHybrid) != msg.encrypted_kem.is_some() {
+        return Err(Error::InvalidPacket);
+    }
     let mut ck = Secret::new(constants.ck0);
     let mut h = constants.h0;
     mix_hash(&mut h, local_public.as_bytes());
@@ -274,10 +345,25 @@ pub(crate) fn consume_initiation(
     ck.set(ck_next);
     drop(es);
     let k = Secret::new(k);
+    let kem = if let Some(encrypted) = msg.encrypted_kem {
+        let mut encoded = [0; KEM_KEY_LEN];
+        aead::open(
+            &k,
+            &aead::nonce_from_counter(0),
+            &h,
+            encrypted,
+            &mut encoded,
+        )
+        .map_err(|_| Error::AuthFailure)?;
+        mix_hash(&mut h, encrypted);
+        Some((msg.attempt, encoded))
+    } else {
+        None
+    };
     let mut static_public = [0u8; 32];
     let opened = aead::open(
         &k,
-        &aead::nonce_from_counter(0),
+        &aead::nonce_from_counter(u64::from(kem.is_some())),
         &h,
         msg.encrypted_static,
         &mut static_public,
@@ -321,6 +407,7 @@ pub(crate) fn consume_initiation(
         eph_public: *msg.ephemeral,
         chain: ck.take(),
         hash: h,
+        kem,
     })
 }
 
@@ -334,9 +421,15 @@ pub(crate) fn create_response(
     psk: &PresharedKey,
     local_index: u32,
     eph_secret_raw: [u8; 32],
+    rng: &mut dyn EntropySource,
     out: &mut [u8],
 ) -> Result<SessionKeys, Error> {
-    if out.len() < HANDSHAKE_RESPONSE_LEN {
+    let protocol = if consumed.kem.is_some() {
+        HandshakeProtocol::TailscaleHybrid
+    } else {
+        HandshakeProtocol::WireGuard
+    };
+    if out.len() < protocol.response_len() {
         return Err(Error::BufferTooSmall);
     }
 
@@ -350,7 +443,26 @@ pub(crate) fn create_response(
 
     // ee
     let ee = Secret::new(x25519::shared_secret(&eph_secret, &consumed.eph_public)?);
-    ck.set(kdf::kdf1(&ck, &*ee));
+    let mut encrypted_kem = [0u8; ENCRYPTED_KEM_CIPHERTEXT_LEN];
+    let kem = if let Some((attempt, encoded)) = &consumed.kem {
+        let (ck_next, key) = kdf::kdf2(&ck, &*ee);
+        ck.set(ck_next);
+        let key = Secret::new(key);
+        let (ciphertext, shared) = kem::encapsulate(encoded, rng)?;
+        aead::seal(
+            &key,
+            &aead::nonce_from_counter(0),
+            &h,
+            &ciphertext,
+            &mut encrypted_kem,
+        )?;
+        mix_hash(&mut h, &encrypted_kem);
+        ck.set(kdf::kdf1(&ck, shared.as_slice()));
+        Some((*attempt, &encrypted_kem))
+    } else {
+        ck.set(kdf::kdf1(&ck, &*ee));
+        None
+    };
     drop(ee);
     // se (responder side: DH(E_priv_r, S_pub_i)).
     let se = Secret::new(x25519::shared_secret(&eph_secret, &consumed.static_public)?);
@@ -377,12 +489,13 @@ pub(crate) fn create_response(
     drop(k);
     mix_hash(&mut h, &encrypted_nothing);
 
-    message::build_response(
+    message::build_response_with_kem(
         out,
         local_index,
         consumed.peer_index,
         &eph_public,
         &encrypted_nothing,
+        kem,
     )?;
 
     // (T_send_i = T_recv_r, T_recv_i = T_send_r) := Kdf2(C, ε)
@@ -411,6 +524,9 @@ pub(crate) fn consume_response(
     psk: &PresharedKey,
     msg: &HandshakeResponse<'_>,
 ) -> Result<SessionKeys, Error> {
+    if inflight.kem.is_some() != msg.encrypted_kem.is_some() {
+        return Err(Error::InvalidPacket);
+    }
     let mut ck = Secret::new(inflight.chain);
     let mut h = inflight.hash;
 
@@ -419,7 +535,25 @@ pub(crate) fn consume_response(
 
     // ee
     let ee = Secret::new(x25519::shared_secret(&inflight.eph_secret, msg.ephemeral)?);
-    ck.set(kdf::kdf1(&ck, &*ee));
+    if let (Some(kem), Some(encrypted)) = (&inflight.kem, msg.encrypted_kem) {
+        let (ck_next, key) = kdf::kdf2(&ck, &*ee);
+        ck.set(ck_next);
+        let key = Secret::new(key);
+        let mut ciphertext = [0; KEM_CIPHERTEXT_LEN];
+        aead::open(
+            &key,
+            &aead::nonce_from_counter(0),
+            &h,
+            encrypted,
+            &mut ciphertext,
+        )
+        .map_err(|_| Error::AuthFailure)?;
+        mix_hash(&mut h, encrypted);
+        let shared = kem.decapsulate(&ciphertext)?;
+        ck.set(kdf::kdf1(&ck, shared.as_slice()));
+    } else {
+        ck.set(kdf::kdf1(&ck, &*ee));
+    }
     drop(ee);
     // se (initiator side: DH(S_priv_i, E_pub_r)).
     let se = Secret::new(x25519::shared_secret(
@@ -495,7 +629,7 @@ mod tests {
 
     fn run_handshake(psk_i: &PresharedKey, psk_r: &PresharedKey) -> Result<(), Error> {
         let mut rng = DeterministicRng::new(0xabcdef);
-        let constants = HandshakeConstants::new();
+        let constants = HandshakeConstants::new(HandshakeProtocol::WireGuard);
         let init = party(&mut rng);
         let resp = party(&mut rng);
 
@@ -509,6 +643,8 @@ mod tests {
             0x1111,
             rng.gen32().unwrap(),
             Tai64N::from_unix(1_700_000_000, 0),
+            HandshakeAttempt::Initial,
+            &mut rng,
             &mut wire1,
         )?;
 
@@ -534,8 +670,14 @@ mod tests {
         );
 
         let mut wire2 = vec![0u8; HANDSHAKE_RESPONSE_LEN];
-        let resp_keys =
-            create_response(&consumed, psk_r, 0x2222, rng.gen32().unwrap(), &mut wire2)?;
+        let resp_keys = create_response(
+            &consumed,
+            psk_r,
+            0x2222,
+            rng.gen32().unwrap(),
+            &mut rng,
+            &mut wire2,
+        )?;
 
         // Initiator consumes the response.
         let parsed = match parse(&wire2)? {
@@ -581,7 +723,7 @@ mod tests {
     #[test]
     fn initiation_for_wrong_responder_fails() {
         let mut rng = DeterministicRng::new(7);
-        let constants = HandshakeConstants::new();
+        let constants = HandshakeConstants::new(HandshakeProtocol::WireGuard);
         let init = party(&mut rng);
         let resp = party(&mut rng);
         let mallory = party(&mut rng);
@@ -595,6 +737,8 @@ mod tests {
             1,
             rng.gen32().unwrap(),
             Tai64N::from_unix(0, 0),
+            HandshakeAttempt::Initial,
+            &mut rng,
             &mut wire,
         )
         .unwrap();
@@ -634,7 +778,7 @@ mod tests {
     #[test]
     fn tampered_initiation_fields_fail() {
         let mut rng = DeterministicRng::new(9);
-        let constants = HandshakeConstants::new();
+        let constants = HandshakeConstants::new(HandshakeProtocol::WireGuard);
         let init = party(&mut rng);
         let resp = party(&mut rng);
 
@@ -647,6 +791,8 @@ mod tests {
             1,
             rng.gen32().unwrap(),
             Tai64N::from_unix(0, 0),
+            HandshakeAttempt::Initial,
+            &mut rng,
             &mut wire,
         )
         .unwrap();
@@ -678,7 +824,7 @@ mod tests {
         // (cloudflare/boringtun src/noise/handshake.rs: INITIAL_CHAIN_KEY
         // and INITIAL_CHAIN_HASH). Agreeing with them anchors our whole
         // BLAKE2s + construction-string pipeline to a third party.
-        let c = HandshakeConstants::new();
+        let c = HandshakeConstants::new(HandshakeProtocol::WireGuard);
         assert_eq!(
             c.ck0,
             [
@@ -702,7 +848,7 @@ mod tests {
         // Two handshakes between the same parties must never share keys
         // (forward secrecy comes from the ephemerals).
         let mut rng = DeterministicRng::new(0x5151);
-        let constants = HandshakeConstants::new();
+        let constants = HandshakeConstants::new(HandshakeProtocol::WireGuard);
         let init = party(&mut rng);
         let resp = party(&mut rng);
         let mut keys = vec![];
@@ -716,6 +862,8 @@ mod tests {
                 i,
                 rng.gen32().unwrap(),
                 Tai64N::from_unix(i.into(), 0),
+                HandshakeAttempt::Initial,
+                &mut rng,
                 &mut w1,
             )
             .unwrap();
@@ -738,6 +886,7 @@ mod tests {
                 &PresharedKey::default(),
                 i,
                 rng.gen32().unwrap(),
+                &mut rng,
                 &mut w2,
             )
             .unwrap();

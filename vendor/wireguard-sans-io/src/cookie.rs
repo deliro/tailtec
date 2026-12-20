@@ -381,7 +381,42 @@ impl CookieChecker {
         out: &mut [u8],
         rng: &mut dyn EntropySource,
     ) -> Result<HandshakeGate, Error> {
-        let m = match message::parse(datagram) {
+        self.gate_parsed(now, remote, under_load, message::parse(datagram), out, rng)
+    }
+
+    /// Gate initiations from WireGuard and Tailscale hybrid peers.
+    ///
+    /// # Errors
+    /// As for [`Self::gate`].
+    pub fn gate_tailscale(
+        &mut self,
+        now: Now,
+        remote: &[u8],
+        under_load: bool,
+        datagram: &[u8],
+        out: &mut [u8],
+        rng: &mut dyn EntropySource,
+    ) -> Result<HandshakeGate, Error> {
+        self.gate_parsed(
+            now,
+            remote,
+            under_load,
+            message::parse_tailscale(datagram),
+            out,
+            rng,
+        )
+    }
+
+    fn gate_parsed(
+        &mut self,
+        now: Now,
+        remote: &[u8],
+        under_load: bool,
+        packet: Result<message::Packet<'_>, Error>,
+        out: &mut [u8],
+        rng: &mut dyn EntropySource,
+    ) -> Result<HandshakeGate, Error> {
+        let m = match packet {
             Ok(message::Packet::HandshakeInitiation(m)) => m,
             _ => return Ok(HandshakeGate::Pass),
         };

@@ -1,7 +1,7 @@
 # wireguard-sans-io
 
-A **sans-I/O**, **`#![no_std]`**, **zero-allocation**, **zero-dependency**,
-**panic-free** implementation of the WireGuard® protocol in Rust 2024.
+A **sans-I/O**, **`#![no_std]`**, **zero-allocation** implementation of the
+WireGuard® protocol in Rust 2024.
 
 The library implements the complete protocol — the Noise IKpsk2 handshake,
 cookie-based DoS mitigation, transport encryption with replay protection,
@@ -9,6 +9,11 @@ and the whitepaper §6 timer state machine — without ever touching a socket,
 reading a clock, spawning a thread, or allocating a byte. Callers feed in
 datagrams, buffers, the current time and entropy; the library hands back
 datagrams to send and plaintext that was received.
+
+Select `HandshakeProtocol::TailscaleHybrid` through
+`Tunnel::with_handshake_protocol` for a peer configured for the Tailscale
+hybrid handshake. The mode uses RustCrypto ML-KEM-768 and requires space
+for 1348-byte initiations and 1196-byte responses.
 
 ```rust
 use wireguard_sans_io::{Config, Encapsulated, Now, Received, StaticSecret, Tunnel};
@@ -44,8 +49,8 @@ exercised as a doctest).
 |---|---|
 | No I/O, no clocks, no global state | API shape: time (`Now`) and entropy (`EntropySource`) are arguments; outputs go to caller buffers |
 | `#![no_std]`, no `alloc` | The crate cannot allocate — verified by building for a core-only target (`x86_64-unknown-uefi`) |
-| No `unsafe` | `#![forbid(unsafe_code)]` + **zero dependencies**, so the guarantee covers every line involved, including all cryptography |
-| No panics | Clippy deny-wall (`indexing_slicing`, `arithmetic_side_effects`, `unwrap_used`, …) **and** `scripts/check_no_panic.sh`, which scans the optimized rlib for `core::panicking` references — there are none |
+| Safe protocol code | The crate forbids unsafe code by default. Some ESP32-S3 transport backends opt in to target-specific linker attributes and assembly |
+| Fallible inputs | Clippy denies unchecked indexing, unchecked arithmetic, and panicking operations in the protocol code |
 | Defensive | mac1 verified before any expensive work; verify-then-decrypt AEAD (forgeries never touch output buffers); replay window advanced only post-authentication; constant-time comparisons; secrets wiped on drop; monotonicity clamp on hostile clocks; internal invariant failures surface as `Error::Internal`, never as panics |
 
 ## Embedding guide: what the library deliberately leaves to you

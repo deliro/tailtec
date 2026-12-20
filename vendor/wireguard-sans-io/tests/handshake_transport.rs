@@ -9,9 +9,12 @@
 )]
 
 mod common;
-use common::{new_pair, new_pair_with};
+use common::{Clock, new_pair, new_pair_with};
+use wireguard_sans_io::testing::DeterministicRng;
 use wireguard_sans_io::{
-    Encapsulated, Error, Received, consts, ip_packet_len, peek, transport_datagram_len,
+    Config, CookieChecker, Encapsulated, Error, HandshakeGate, HandshakeProtocol, PollOutput,
+    Received, SendReason, StaticSecret, Tunnel, consts, ip_packet_len, peek,
+    transport_datagram_len,
 };
 
 #[test]
@@ -75,6 +78,59 @@ fn handshake_wire_messages_have_spec_sizes() {
     };
     assert_eq!(one.len(), 16 + 16 + 16); // header + padded(1)=16 + tag
     assert_eq!(one.len(), transport_datagram_len(1));
+}
+
+#[test]
+fn hybrid_cookie_gate_accepts_the_authenticated_retry() {
+    let mut rng = DeterministicRng::new(0x768);
+    let a_key = StaticSecret::generate(&mut rng).unwrap();
+    let b_key = StaticSecret::generate(&mut rng).unwrap();
+    let a_public = a_key.public_key();
+    let b_public = b_key.public_key();
+    let mut gate = CookieChecker::new(&b_public);
+    let protocol = HandshakeProtocol::TailscaleHybrid;
+    let mut a = Tunnel::with_handshake_protocol(Config::new(a_key, b_public), protocol).unwrap();
+    let mut b = Tunnel::with_handshake_protocol(Config::new(b_key, a_public), protocol).unwrap();
+    let mut clock = Clock::new();
+    let now = clock.now();
+    let mut outbound = [0; consts::HYBRID_HANDSHAKE_INITIATION_LEN];
+    let mut reply = [0; consts::HYBRID_HANDSHAKE_RESPONSE_LEN];
+    let remote = b"example endpoint";
+
+    let initial = a.initiate_handshake(now, &mut outbound, &mut rng).unwrap();
+    let HandshakeGate::CookieReply(len) = gate
+        .gate_tailscale(now, remote, true, initial, &mut reply, &mut rng)
+        .unwrap()
+    else {
+        panic!("responder did not issue a cookie")
+    };
+    assert!(matches!(
+        a.decapsulate(now, remote, false, &reply[..len], &mut outbound, &mut rng),
+        Ok(Received::CookieStored)
+    ));
+
+    let now = clock.advance(consts::REKEY_TIMEOUT + consts::REKEY_TIMEOUT_JITTER_MAX);
+    let PollOutput::Send(retry, SendReason::HandshakeRetransmit) =
+        a.poll(now, &mut outbound, &mut rng).unwrap()
+    else {
+        panic!("expected a timed retry")
+    };
+    assert_eq!(retry[..4], [1, 0, 0, 128]);
+    assert_eq!(
+        gate.gate_tailscale(now, remote, true, retry, &mut reply, &mut rng),
+        Ok(HandshakeGate::Pass)
+    );
+    let Received::Reply(response) = b
+        .decapsulate(now, remote, false, retry, &mut reply, &mut rng)
+        .unwrap()
+    else {
+        panic!("responder did not accept the retry")
+    };
+    assert_eq!(response[..4], [2, 0, 0, 128]);
+    assert!(matches!(
+        a.decapsulate(now, remote, false, response, &mut outbound, &mut rng),
+        Ok(Received::HandshakeComplete)
+    ));
 }
 
 #[test]

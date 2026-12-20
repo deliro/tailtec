@@ -366,6 +366,20 @@ fn write_header(out: &mut [u8], msg_type: u8) -> Result<(), Error> {
     Ok(())
 }
 
+fn write_handshake_header(
+    out: &mut [u8],
+    msg_type: u8,
+    attempt: HandshakeAttempt,
+) -> Result<(), Error> {
+    let (header, _) = out.split_first_chunk_mut::<4>().ok_or(Error::Internal)?;
+    let flags = match attempt {
+        HandshakeAttempt::Initial => 0,
+        HandshakeAttempt::Retry => TAILSCALE_RETRY_BIT,
+    };
+    *header = (u32::from(msg_type) | flags).to_le_bytes();
+    Ok(())
+}
+
 /// Assemble a handshake initiation into `out` (mac fields zeroed; the
 /// cookie layer fills them). Returns the 148-byte message slice.
 ///
@@ -378,16 +392,42 @@ pub fn build_initiation<'a>(
     encrypted_static: &[u8; 48],
     encrypted_timestamp: &[u8; 28],
 ) -> Result<&'a mut [u8], Error> {
-    let msg = out
-        .get_mut(..HANDSHAKE_INITIATION_LEN)
-        .ok_or(Error::BufferTooSmall)?;
+    build_initiation_with_kem(
+        out,
+        sender_index,
+        ephemeral,
+        encrypted_static,
+        encrypted_timestamp,
+        None,
+    )
+}
+
+pub(crate) fn build_initiation_with_kem<'a>(
+    out: &'a mut [u8],
+    sender_index: u32,
+    ephemeral: &[u8; 32],
+    encrypted_static: &[u8; 48],
+    encrypted_timestamp: &[u8; 28],
+    kem: Option<(HandshakeAttempt, &[u8; ENCRYPTED_KEM_KEY_LEN])>,
+) -> Result<&'a mut [u8], Error> {
+    let len = if kem.is_some() {
+        HYBRID_HANDSHAKE_INITIATION_LEN
+    } else {
+        HANDSHAKE_INITIATION_LEN
+    };
+    let msg = out.get_mut(..len).ok_or(Error::BufferTooSmall)?;
     msg.fill(0);
-    write_header(msg, TYPE_HANDSHAKE_INITIATION)?;
+    write_handshake_header(
+        msg,
+        TYPE_HANDSHAKE_INITIATION,
+        kem.map_or(HandshakeAttempt::Initial, |(attempt, _)| attempt),
+    )?;
     let rest = msg.get_mut(4..).ok_or(Error::Internal)?;
     let (sender, rest) = rest.split_first_chunk_mut::<4>().ok_or(Error::Internal)?;
     *sender = sender_index.to_le_bytes();
     let (eph, rest) = rest.split_first_chunk_mut::<32>().ok_or(Error::Internal)?;
     *eph = *ephemeral;
+    let rest = write_kem(rest, kem.map(|(_, encrypted)| encrypted))?;
     let (st, rest) = rest.split_first_chunk_mut::<48>().ok_or(Error::Internal)?;
     *st = *encrypted_static;
     let (ts, _macs) = rest.split_first_chunk_mut::<28>().ok_or(Error::Internal)?;
@@ -407,11 +447,36 @@ pub fn build_response<'a>(
     ephemeral: &[u8; 32],
     encrypted_nothing: &[u8; 16],
 ) -> Result<&'a mut [u8], Error> {
-    let msg = out
-        .get_mut(..HANDSHAKE_RESPONSE_LEN)
-        .ok_or(Error::BufferTooSmall)?;
+    build_response_with_kem(
+        out,
+        sender_index,
+        receiver_index,
+        ephemeral,
+        encrypted_nothing,
+        None,
+    )
+}
+
+pub(crate) fn build_response_with_kem<'a>(
+    out: &'a mut [u8],
+    sender_index: u32,
+    receiver_index: u32,
+    ephemeral: &[u8; 32],
+    encrypted_nothing: &[u8; 16],
+    kem: Option<(HandshakeAttempt, &[u8; ENCRYPTED_KEM_CIPHERTEXT_LEN])>,
+) -> Result<&'a mut [u8], Error> {
+    let len = if kem.is_some() {
+        HYBRID_HANDSHAKE_RESPONSE_LEN
+    } else {
+        HANDSHAKE_RESPONSE_LEN
+    };
+    let msg = out.get_mut(..len).ok_or(Error::BufferTooSmall)?;
     msg.fill(0);
-    write_header(msg, TYPE_HANDSHAKE_RESPONSE)?;
+    write_handshake_header(
+        msg,
+        TYPE_HANDSHAKE_RESPONSE,
+        kem.map_or(HandshakeAttempt::Initial, |(attempt, _)| attempt),
+    )?;
     let rest = msg.get_mut(4..).ok_or(Error::Internal)?;
     let (sender, rest) = rest.split_first_chunk_mut::<4>().ok_or(Error::Internal)?;
     *sender = sender_index.to_le_bytes();
@@ -419,9 +484,22 @@ pub fn build_response<'a>(
     *receiver = receiver_index.to_le_bytes();
     let (eph, rest) = rest.split_first_chunk_mut::<32>().ok_or(Error::Internal)?;
     *eph = *ephemeral;
+    let rest = write_kem(rest, kem.map(|(_, encrypted)| encrypted))?;
     let (nothing, _macs) = rest.split_first_chunk_mut::<16>().ok_or(Error::Internal)?;
     *nothing = *encrypted_nothing;
     Ok(msg)
+}
+
+fn write_kem<'a, const N: usize>(
+    rest: &'a mut [u8],
+    encrypted_kem: Option<&[u8; N]>,
+) -> Result<&'a mut [u8], Error> {
+    let Some(encrypted_kem) = encrypted_kem else {
+        return Ok(rest);
+    };
+    let (slot, rest) = rest.split_first_chunk_mut::<N>().ok_or(Error::Internal)?;
+    *slot = *encrypted_kem;
+    Ok(rest)
 }
 
 /// Assemble a cookie reply into `out`. Returns the 64-byte message slice.

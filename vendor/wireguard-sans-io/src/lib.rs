@@ -1,7 +1,8 @@
 //! A sans-I/O implementation of the WireGuard® protocol.
 //!
 //! This crate implements the complete WireGuard protocol logic — the
-//! Noise IKpsk2 handshake, cookie-based DoS mitigation, transport data
+//! Noise IKpsk2 handshake, Tailscale's hybrid Noise IKhfs+psk2 handshake,
+//! cookie-based DoS mitigation, transport data
 //! encryption with replay protection, and the whitepaper §6 timer state
 //! machine — without performing any I/O, taking any locks, reading any
 //! clocks, or allocating any memory.
@@ -19,9 +20,8 @@
 //! * Unsafe code is forbidden at the crate root. The optional ESP32-S3
 //!   IRAM build permits the linker attributes on two scalar routines. The
 //!   routines continue to use safe Rust.
-//! * **Panic-free**: all reachable panic sites are forbidden by `clippy`
-//!   lints (no indexing, no unchecked arithmetic, no `unwrap`); release
-//!   objects are additionally scanned for `core::panicking` references in CI.
+//! * **Fallible inputs**: `clippy` forbids unchecked indexing and
+//!   arithmetic, panicking operations and `unwrap` in the protocol code.
 //! * **Defensive**: incoming data is authenticated before it is parsed any
 //!   further or allowed to mutate state; plaintext is never written to the
 //!   caller's buffer unless authentication succeeded; secret material is
@@ -63,6 +63,7 @@ mod cookie;
 pub mod crypto;
 mod entropy;
 mod error;
+mod kem;
 mod keys;
 pub mod message;
 mod noise;
@@ -79,6 +80,7 @@ pub use entropy::{EntropyError, EntropySource};
 pub use error::Error;
 pub use keys::{PresharedKey, PublicKey, StaticSecret};
 pub use message::{PacketKind, ip_packet_len, peek, peek_tailscale};
+pub use noise::HandshakeProtocol;
 pub use time::{Now, Tai64N, Ticks};
 pub use tunnel::{
     Config, Encapsulated, PollOutput, Received, SendReason, Stats, Tunnel, padded_len,

@@ -191,8 +191,7 @@ fn xor_block(data: &mut [u8], keystream: &[u32; 16]) {
 /// [`Scalar`] (this module's safe, RFC-validated implementation); the
 /// `wireguard-chacha-simd` crate provides AVX2/NEON backends that
 /// produce the **identical** keystream. [`crate::Tunnel`] is generic
-/// over this trait with [`Scalar`] as the default, so the core stays
-/// `#![forbid(unsafe_code)]` and zero-dependency while embedders that
+/// over this trait with [`Scalar`] as the default. Embedders that
 /// want SIMD instantiate `Tunnel<simd::Best>`.
 ///
 /// # Contract

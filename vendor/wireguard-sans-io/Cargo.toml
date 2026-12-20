@@ -11,7 +11,7 @@
 
 [package]
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 name = "wireguard-sans-io"
 version = "1.0.0"
 build = false
@@ -20,7 +20,7 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "A sans-I/O, no_std, zero-allocation, zero-dependency, panic-free WireGuard protocol implementation"
+description = "A sans-I/O, no_std, zero-allocation WireGuard implementation with optional hybrid handshakes"
 readme = "README.md"
 keywords = [
     "wireguard",
@@ -128,6 +128,8 @@ name = "timers_lifecycle"
 path = "tests/timers_lifecycle.rs"
 
 [dependencies]
+ml-kem = { version = "0.3.8", default-features = false, features = ["zeroize"] }
+zeroize = { version = "1.8", default-features = false }
 
 [dev-dependencies]
 
