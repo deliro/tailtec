@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-use super::workspace::Workspace;
+use super::workspace::{Workspace, WorkspaceLease, WorkspaceSource};
 use super::{Ciphertext, EncapsulationKeyBytes, EntropySource, Error, SharedSecret, Zeroizing};
 use crate::consts::{KEM_CIPHERTEXT_LEN, KEM_KEY_LEN};
 use core::ffi::c_int;
@@ -44,8 +44,11 @@ impl EphemeralKem {
     }
 
     #[inline(never)]
-    pub(crate) fn encapsulation_key(&self) -> Result<EncapsulationKeyBytes, Error> {
-        let mut workspace = Workspace::try_new()?;
+    pub(crate) fn encapsulation_key(
+        &self,
+        source: WorkspaceSource,
+    ) -> Result<EncapsulationKeyBytes, Error> {
+        let mut workspace = WorkspaceLease::try_new(source)?;
         let mut pk = [0; KEM_KEY_LEN];
         let mut sk = Zeroizing::new([0; 2400]);
         // SAFETY: Buffers are distinct and sized for the ML-KEM-768 C API.
@@ -56,8 +59,12 @@ impl EphemeralKem {
     }
 
     #[inline(never)]
-    pub(crate) fn decapsulate(&self, ciphertext: &Ciphertext) -> Result<SharedSecret, Error> {
-        let mut workspace = Workspace::try_new()?;
+    pub(crate) fn decapsulate(
+        &self,
+        ciphertext: &Ciphertext,
+        source: WorkspaceSource,
+    ) -> Result<SharedSecret, Error> {
+        let mut workspace = WorkspaceLease::try_new(source)?;
         let mut pk = [0; KEM_KEY_LEN];
         let mut sk = Zeroizing::new([0; 2400]);
         let mut ss = Zeroizing::new([0; 32]);
@@ -76,11 +83,12 @@ impl EphemeralKem {
 pub(crate) fn encapsulate(
     encoded: &EncapsulationKeyBytes,
     rng: &mut dyn EntropySource,
+    source: WorkspaceSource,
 ) -> Result<(Ciphertext, SharedSecret), Error> {
     let mut random = Zeroizing::new([0; 32]);
     rng.fill(random.as_mut_slice())
         .map_err(|_| Error::EntropyFailure)?;
-    let mut workspace = Workspace::try_new()?;
+    let mut workspace = WorkspaceLease::try_new(source)?;
     let mut ct = [0; KEM_CIPHERTEXT_LEN];
     let mut ss = Zeroizing::new([0; 32]);
     // SAFETY: Buffers are distinct and sized for the ML-KEM-768 C API.

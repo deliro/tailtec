@@ -15,6 +15,8 @@ use embedded_io_async::Write;
 use embedded_tls::{Aes128GcmSha256, TlsConfig, TlsConnection, TlsContext, TlsError};
 use rsa::sha2::{Digest, Sha256};
 use tailtec_core::control_key::{ControlKeys, KeyError, MAX_KEY_RESPONSE_BYTES, parse_keys};
+#[cfg(feature = "xiao-kem-workspace")]
+use tailtec_core::wireguard::KemWorkspaceReserve;
 use zeroize::Zeroize;
 
 use crate::identity::DeviceIdentity;
@@ -23,6 +25,30 @@ use crate::identity::DeviceIdentity;
 type Peer = tailtec_core::wireguard::PeerWithBackend<crate::wg_dual::Dual>;
 #[cfg(not(feature = "xiao-wg-dual"))]
 use tailtec_core::wireguard::Peer;
+
+#[cfg(feature = "xiao-kem-workspace")]
+static KEM_WORKSPACE: embassy_sync::once_lock::OnceLock<KemWorkspaceReserve> =
+    embassy_sync::once_lock::OnceLock::new();
+
+#[cfg(feature = "xiao-kem-workspace")]
+pub fn reserve_kem_workspace() {
+    if crate::psram_capacity::available()
+        && let Ok(reserve) = KemWorkspaceReserve::try_new()
+    {
+        let _ = KEM_WORKSPACE.init(reserve);
+    }
+    let reserved = KEM_WORKSPACE
+        .try_get()
+        .map_or(0, KemWorkspaceReserve::capacity);
+    esp_println::println!("TAILTEC HYBRID WORKSPACE reserved_bytes={}", reserved);
+}
+
+#[cfg(feature = "xiao-kem-workspace")]
+fn attach_kem_workspace(peer: &mut Peer) {
+    if let Some(reserve) = KEM_WORKSPACE.try_get() {
+        peer.use_kem_workspace_reserve(reserve);
+    }
+}
 
 pub fn backend_log_id(identity: &DeviceIdentity) -> [u8; 32] {
     let mut log_id = Sha256::new();

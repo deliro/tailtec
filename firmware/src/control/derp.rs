@@ -190,6 +190,8 @@ pub async fn probe(
     .ok_or("DERP map")?
     .map_err(|_| "DERP peer")?;
     let peer = peer.as_mut().ok_or("DERP peer")?;
+    #[cfg(feature = "xiao-kem-workspace")]
+    super::attach_kem_workspace(peer);
     #[cfg(not(feature = "headless-xiao"))]
     peer.track_traffic(&traffic::COUNTERS);
     let route = RouteContext {

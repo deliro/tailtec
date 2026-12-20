@@ -18,7 +18,7 @@ use crate::consts::{
     IDENTIFIER, KEM_CIPHERTEXT_LEN, KEM_KEY_LEN,
 };
 use crate::crypto::{aead, blake2s, ct, kdf, x25519};
-use crate::kem::{self, EncapsulationKeyBytes, EphemeralKem};
+use crate::kem::{self, EncapsulationKeyBytes, EphemeralKem, WorkspaceSource};
 use crate::keys::{PresharedKey, PublicKey, StaticSecret};
 use crate::message::{self, HandshakeAttempt, HandshakeInitiation, HandshakeResponse};
 use crate::time::Tai64N;
@@ -91,6 +91,7 @@ pub(crate) struct HandshakeConstants {
     pub ck0: [u8; 32],
     pub h0: [u8; 32],
     pub protocol: HandshakeProtocol,
+    pub workspace: WorkspaceSource,
 }
 
 impl HandshakeConstants {
@@ -101,7 +102,12 @@ impl HandshakeConstants {
         };
         let ck0 = blake2s::hash(&[construction]);
         let h0 = blake2s::hash(&[&ck0, IDENTIFIER]);
-        Self { ck0, h0, protocol }
+        Self {
+            ck0,
+            h0,
+            protocol,
+            workspace: WorkspaceSource::Heap,
+        }
     }
 }
 
@@ -214,7 +220,7 @@ pub(crate) fn create_initiation(
         HandshakeProtocol::WireGuard => None,
         HandshakeProtocol::TailscaleHybrid => {
             let kem = EphemeralKem::generate(rng)?;
-            let encoded = kem.encapsulation_key()?;
+            let encoded = kem.encapsulation_key(constants.workspace)?;
             aead::seal(
                 &k,
                 &aead::nonce_from_counter(0),
@@ -423,6 +429,7 @@ pub(crate) fn create_response(
     eph_secret_raw: [u8; 32],
     rng: &mut dyn EntropySource,
     out: &mut [u8],
+    workspace: WorkspaceSource,
 ) -> Result<SessionKeys, Error> {
     let protocol = if consumed.kem.is_some() {
         HandshakeProtocol::TailscaleHybrid
@@ -448,7 +455,7 @@ pub(crate) fn create_response(
         let (ck_next, key) = kdf::kdf2(&ck, &*ee);
         ck.set(ck_next);
         let key = Secret::new(key);
-        let (ciphertext, shared) = kem::encapsulate(encoded, rng)?;
+        let (ciphertext, shared) = kem::encapsulate(encoded, rng, workspace)?;
         aead::seal(
             &key,
             &aead::nonce_from_counter(0),
@@ -523,6 +530,7 @@ pub(crate) fn consume_response(
     local_static: &StaticSecret,
     psk: &PresharedKey,
     msg: &HandshakeResponse<'_>,
+    workspace: WorkspaceSource,
 ) -> Result<SessionKeys, Error> {
     if inflight.kem.is_some() != msg.encrypted_kem.is_some() {
         return Err(Error::InvalidPacket);
@@ -549,7 +557,7 @@ pub(crate) fn consume_response(
         )
         .map_err(|_| Error::AuthFailure)?;
         mix_hash(&mut h, encrypted);
-        let shared = kem.decapsulate(&ciphertext)?;
+        let shared = kem.decapsulate(&ciphertext, workspace)?;
         ck.set(kdf::kdf1(&ck, shared.as_slice()));
     } else {
         ck.set(kdf::kdf1(&ck, &*ee));
@@ -677,6 +685,7 @@ mod tests {
             rng.gen32().unwrap(),
             &mut rng,
             &mut wire2,
+            constants.workspace,
         )?;
 
         // Initiator consumes the response.
@@ -685,7 +694,8 @@ mod tests {
             _ => return Err(Error::Internal),
         };
         assert_eq!(parsed.receiver_index, 0x1111);
-        let init_keys = consume_response(&inflight, &init.secret, psk_i, &parsed)?;
+        let init_keys =
+            consume_response(&inflight, &init.secret, psk_i, &parsed, constants.workspace)?;
 
         // Key agreement, direction-crossed.
         assert_eq!(init_keys.send, resp_keys.recv);
@@ -888,14 +898,21 @@ mod tests {
                 rng.gen32().unwrap(),
                 &mut rng,
                 &mut w2,
+                constants.workspace,
             )
             .unwrap();
             let parsed = match parse(&w2).unwrap() {
                 Packet::HandshakeResponse(m) => m,
                 _ => unreachable!(),
             };
-            let ik = consume_response(&inflight, &init.secret, &PresharedKey::default(), &parsed)
-                .unwrap();
+            let ik = consume_response(
+                &inflight,
+                &init.secret,
+                &PresharedKey::default(),
+                &parsed,
+                constants.workspace,
+            )
+            .unwrap();
             keys.push((ik.send, ik.recv));
         }
         assert_ne!(keys[0], keys[1]);

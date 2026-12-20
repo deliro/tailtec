@@ -398,6 +398,26 @@ impl Tunnel<Scalar> {
 }
 
 impl<C: ChaChaImpl> Tunnel<C> {
+    /// Use a preallocated workspace when no other operation is borrowing it.
+    #[cfg(feature = "reusable-kem-workspace")]
+    pub fn set_kem_workspace_reserve(
+        &mut self,
+        reserve: Option<&'static crate::KemWorkspaceReserve>,
+    ) {
+        use crate::kem::WorkspaceSource;
+        self.constants.workspace = reserve.map_or(WorkspaceSource::Heap, WorkspaceSource::Reserved);
+    }
+
+    /// The workspace reserve currently bound to this tunnel, if any.
+    #[cfg(feature = "reusable-kem-workspace")]
+    #[must_use]
+    pub const fn kem_workspace_reserve(&self) -> Option<&'static crate::KemWorkspaceReserve> {
+        match self.constants.workspace {
+            crate::kem::WorkspaceSource::Heap => None,
+            crate::kem::WorkspaceSource::Reserved(reserve) => Some(reserve),
+        }
+    }
+
     /// Build a tunnel with an explicit ChaCha20 backend `C`.
     ///
     /// The backend affects only the bulk transport keystream; handshake
@@ -654,8 +674,15 @@ impl<C: ChaChaImpl> Tunnel<C> {
                 }
                 let local_index = self.fresh_index(rng)?;
                 let eph = rng.gen32().map_err(|_| Error::EntropyFailure)?;
-                let keys =
-                    noise::create_response(&consumed, &self.psk, local_index, eph, rng, out)?;
+                let keys = noise::create_response(
+                    &consumed,
+                    &self.psk,
+                    local_index,
+                    eph,
+                    rng,
+                    out,
+                    self.constants.workspace,
+                )?;
                 let msg = out
                     .get_mut(..protocol.response_len())
                     .ok_or(Error::Internal)?;
@@ -700,17 +727,22 @@ impl<C: ChaChaImpl> Tunnel<C> {
                     let wire = out.get(..n).ok_or(Error::Internal)?;
                     return Ok(Received::Reply(wire));
                 }
-                let keys =
-                    match noise::consume_response(inflight, &self.local_static, &self.psk, &m) {
-                        Ok(keys) => keys,
-                        Err(Error::KemWorkspaceUnavailable) => {
-                            return Err(Error::KemWorkspaceUnavailable);
-                        }
-                        Err(e) => {
-                            self.stats.auth_failures = self.stats.auth_failures.saturating_add(1);
-                            return Err(e);
-                        }
-                    };
+                let keys = match noise::consume_response(
+                    inflight,
+                    &self.local_static,
+                    &self.psk,
+                    &m,
+                    self.constants.workspace,
+                ) {
+                    Ok(keys) => keys,
+                    Err(Error::KemWorkspaceUnavailable) => {
+                        return Err(Error::KemWorkspaceUnavailable);
+                    }
+                    Err(e) => {
+                        self.stats.auth_failures = self.stats.auth_failures.saturating_add(1);
+                        return Err(e);
+                    }
+                };
                 // Commit: the new session becomes current (whitepaper §6.3).
                 self.inflight = None;
                 self.previous = self.current.take();
@@ -1889,5 +1921,58 @@ mod tests {
             a.initiate_handshake(later, &mut wa2, &mut ConstRng),
             Err(Error::EntropyFailure)
         ));
+    }
+
+    #[cfg(feature = "reusable-kem-workspace")]
+    #[test]
+    fn hybrid_renewal_uses_the_reserved_workspace() {
+        use crate::KemWorkspaceReserve;
+        use crate::kem::fail_next_allocation;
+
+        static RESERVE: std::sync::OnceLock<KemWorkspaceReserve> = std::sync::OnceLock::new();
+        let reserve = RESERVE.get_or_init(|| KemWorkspaceReserve::try_new().unwrap());
+        let mut rng = DeterministicRng::new(0x7eb7);
+        let a_key = StaticSecret::generate(&mut rng).unwrap();
+        let b_key = StaticSecret::generate(&mut rng).unwrap();
+        let a_pub = a_key.public_key();
+        let b_pub = b_key.public_key();
+        let protocol = HandshakeProtocol::TailscaleHybrid;
+        let mut a = Tunnel::with_handshake_protocol(Config::new(a_key, b_pub), protocol).unwrap();
+        let mut b = Tunnel::with_handshake_protocol(Config::new(b_key, a_pub), protocol).unwrap();
+        a.set_kem_workspace_reserve(Some(reserve));
+        b.set_kem_workspace_reserve(Some(reserve));
+        let (mut wa, mut wb) = ([0u8; 2048], [0u8; 2048]);
+
+        // All three synchronous operations must succeed without allocating.
+        fail_next_allocation();
+        for seconds in [0_u64, 120] {
+            let now = Now::new(
+                seconds.saturating_mul(1_000_000_000),
+                1_700_000_000_u64.saturating_add(seconds),
+                0,
+            );
+            let init = a.initiate_handshake(now, &mut wa, &mut rng).unwrap();
+            let Received::Reply(reply) = b
+                .decapsulate(now, &[], false, init, &mut wb, &mut rng)
+                .unwrap()
+            else {
+                panic!("expected a hybrid response");
+            };
+            assert!(matches!(
+                a.decapsulate(now, &[], false, reply, &mut wa, &mut rng),
+                Ok(Received::HandshakeComplete)
+            ));
+        }
+        assert_eq!(a.stats().handshakes_completed, 2);
+
+        a.set_kem_workspace_reserve(None);
+        assert_eq!(
+            a.initiate_handshake(
+                Now::new(240_000_000_000, 1_700_000_240, 0),
+                &mut wa,
+                &mut rng
+            ),
+            Err(Error::KemWorkspaceUnavailable)
+        );
     }
 }

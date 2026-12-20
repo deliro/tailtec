@@ -18,6 +18,9 @@ mod miri;
 mod workspace;
 
 pub(crate) use backend::{EphemeralKem, encapsulate};
+#[cfg(feature = "reusable-kem-workspace")]
+pub use workspace::KemWorkspaceReserve;
+pub(crate) use workspace::WorkspaceSource;
 
 #[cfg(test)]
 pub(crate) use workspace::fail_next_allocation;

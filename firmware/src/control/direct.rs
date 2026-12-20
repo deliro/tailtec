@@ -138,6 +138,8 @@ pub(super) fn init_peer(
     map.with_snapshot(|map| Peer::init_in(peer, map, *identity.node_private_key(), peer_ip, now))
         .ok_or("direct map")?
         .map_err(|_| "direct peer")?;
+    #[cfg(feature = "xiao-kem-workspace")]
+    super::attach_kem_workspace(peer.as_mut().ok_or("direct peer")?);
     #[cfg(not(feature = "headless-xiao"))]
     peer.as_mut()
         .ok_or("direct peer")?

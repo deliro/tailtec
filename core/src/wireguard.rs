@@ -18,6 +18,8 @@ macro_rules! protocol_call {
 }
 
 pub use echo::{EchoProbe, echo_reply};
+#[cfg(feature = "reusable-kem-workspace")]
+pub use wireguard_sans_io::KemWorkspaceReserve;
 pub use wireguard_sans_io::{
     ChaChaImpl, Encapsulated, EntropyError, EntropySource, Now, PacketKind, PollOutput, Scalar,
     Ticks, peek_tailscale,
@@ -230,6 +232,13 @@ impl<B: ChaChaImpl> PeerWithBackend<B> {
         now: Now,
     ) -> Result<(), Error> {
         Self::build(map, private, peer_ip, now, |peer| {
+            #[cfg(feature = "reusable-kem-workspace")]
+            let peer = {
+                let mut peer = peer;
+                peer.tunnel
+                    .set_kem_workspace_reserve(self.tunnel.kem_workspace_reserve());
+                peer
+            };
             #[cfg(feature = "wireguard-traffic")]
             let peer = Self {
                 traffic: self.traffic,
@@ -237,6 +246,12 @@ impl<B: ChaChaImpl> PeerWithBackend<B> {
             };
             *self = peer;
         })
+    }
+
+    /// Share a preallocated KEM workspace with this peer and any later rebind.
+    #[cfg(feature = "reusable-kem-workspace")]
+    pub fn use_kem_workspace_reserve(&mut self, reserve: &'static KemWorkspaceReserve) {
+        self.tunnel.set_kem_workspace_reserve(Some(reserve));
     }
 
     fn build<T>(

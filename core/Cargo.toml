@@ -6,6 +6,7 @@ edition = "2024"
 [features]
 default = ["wireguard-traffic"]
 wireguard-traffic = []
+reusable-kem-workspace = ["wireguard-sans-io/reusable-kem-workspace"]
 esp32s3-wg-word-xor = ["wireguard-sans-io/esp32s3-word-xor"]
 esp32s3-wg-hot-iram = ["wireguard-sans-io/esp32s3-hot-iram"]
 esp32s3-wg-fast-rounds = ["wireguard-sans-io/esp32s3-fast-rounds"]

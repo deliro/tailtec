@@ -64,6 +64,8 @@ pub use cookie::{CookieChecker, HandshakeGate};
 pub use crypto::chacha20::{ChaChaImpl, Scalar};
 pub use entropy::{EntropyError, EntropySource};
 pub use error::Error;
+#[cfg(feature = "reusable-kem-workspace")]
+pub use kem::KemWorkspaceReserve;
 pub use keys::{PresharedKey, PublicKey, StaticSecret};
 pub use message::{PacketKind, ip_packet_len, peek, peek_tailscale};
 pub use noise::HandshakeProtocol;

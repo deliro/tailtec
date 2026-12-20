@@ -204,6 +204,9 @@ async fn main(spawner: embassy_executor::Spawner) {
     } else {
         71 * 1024
     });
+    // Keep the 32 KiB reclaimed region available for control HTTPS.
+    #[cfg(feature = "xiao-kem-workspace")]
+    control::reserve_kem_workspace();
     esp_alloc::heap_allocator!(#[esp_hal::ram(unstable(dcache_reclaimed))] size: 32 * 1024);
     let timer = esp_hal::timer::timg::TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timer.timer0, peripherals.FROM_CPU_INTR0);

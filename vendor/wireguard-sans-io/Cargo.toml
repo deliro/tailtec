@@ -41,6 +41,7 @@ repository = "https://github.com/mjsabby/wireguard-sans-io"
 esp32s3-word-xor = ["esp32s3-hot-iram"]
 esp32s3-hot-iram = []
 esp32s3-fast-rounds = ["esp32s3-hot-iram"]
+reusable-kem-workspace = ["dep:critical-section"]
 
 [lib]
 name = "wireguard_sans_io"
@@ -131,6 +132,7 @@ name = "timers_lifecycle"
 path = "tests/timers_lifecycle.rs"
 
 [dependencies]
+critical-section = { version = "1.2", optional = true }
 zeroize = { version = "1.8", default-features = false }
 
 [target.'cfg(miri)'.dependencies]
@@ -140,6 +142,7 @@ ml-kem = { version = "0.3.8", default-features = false, features = ["zeroize"] }
 cc = "1"
 
 [dev-dependencies]
+critical-section = { version = "1.2", features = ["std"] }
 
 [lints.clippy]
 arithmetic_side_effects = "deny"
