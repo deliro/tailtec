@@ -223,6 +223,55 @@ fn runner_slots_keep_cross_thread_wakes_separate_and_retire_stale_wakes() {
     assert_eq!(second_parent.0.load(Ordering::Relaxed), 1);
 }
 
+#[test]
+fn runner_wakes_the_parent_without_holding_a_critical_section() {
+    use std::{
+        sync::{Mutex, atomic::AtomicBool, mpsc},
+        time::Duration,
+    };
+
+    const TEST_WAIT: Duration = Duration::from_secs(5);
+
+    struct CheckWake {
+        start: mpsc::Sender<()>,
+        done: Mutex<mpsc::Receiver<()>>,
+        observed: AtomicBool,
+    }
+
+    impl Wake for CheckWake {
+        fn wake(self: Arc<Self>) {
+            self.start.send(()).unwrap();
+            let done = self.done.lock().unwrap();
+            self.observed
+                .store(done.recv_timeout(TEST_WAIT).is_ok(), Ordering::Relaxed);
+        }
+    }
+
+    static WAKE: net_runner::RunnerWakeSlot = net_runner::RunnerWakeSlot::new();
+    let (start_tx, start_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let parent = Arc::new(CheckWake {
+        start: start_tx,
+        done: Mutex::new(done_rx),
+        observed: AtomicBool::new(false),
+    });
+    let parent_waker = Waker::from(Arc::clone(&parent));
+    let mut runner = WAKE.take();
+    let lease = runner.lease();
+    let runner_waker = capture_runner_waker(&lease, &parent_waker);
+    let observer = std::thread::spawn(move || {
+        if start_rx.recv_timeout(TEST_WAIT).is_ok() {
+            critical_section::with(|_| done_tx.send(()).unwrap());
+        }
+    });
+
+    runner_waker.wake();
+    observer.join().unwrap();
+    // Invoking the parent under the critical section blocks the observer
+    // until the callback times out and releases the section.
+    assert!(parent.observed.load(Ordering::Relaxed));
+}
+
 fn capture_runner_waker(lease: &net_runner::RunnerPollLease<'_>, parent: &Waker) -> Waker {
     let runner = pin!(poll_fn(|cx| Poll::Ready(cx.waker().clone())));
     match lease.poll(runner, parent) {

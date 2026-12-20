@@ -55,6 +55,7 @@ esp-hal = { version = "=1.2.2", features = ["esp32s3", "unstable"] }
 esp-bootloader-direct-boot = { path = "../vendor/esp-bootloader-direct-boot", features = ["esp32s3"] }
 esp-println = { version = "=0.18.0", default-features = false, features = ["esp32s3"] }
 esp-storage = { version = "=0.10.0", features = ["esp32s3"] }
+futures-util = { version = "=0.3.34", default-features = false }
 heapless = "=0.9.4"
 httparse = { version = "=1.10.1", default-features = false }
 p256 = { version = "=0.13.2", default-features = false, features = ["ecdsa"] }

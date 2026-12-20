@@ -5,10 +5,12 @@ use core::{
     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
 };
 
-use embassy_sync::waitqueue::AtomicWaker;
+use futures_util::task::AtomicWaker;
 use static_cell::ConstStaticCell;
 
 struct RunnerWake {
+    // esp-rtos wakes timers with its scheduler lock held. Do not acquire
+    // the global critical section here: radio wakes can enter the scheduler.
     parent: AtomicWaker,
     deferred: AtomicBool,
 }
@@ -82,6 +84,7 @@ impl RunnerPollLease<'_> {
 
     #[inline(never)]
     pub fn poll<F: Future>(&self, runner: Pin<&mut F>, parent: &Waker) -> Poll<F::Output> {
+        // Waking consumes the registration and queues our next poll.
         self.0.state.parent.register(parent);
         self.0.state.deferred.store(false, Relaxed);
         runner.poll(&mut Context::from_waker(&self.0.waker))
@@ -91,6 +94,6 @@ impl RunnerPollLease<'_> {
 impl Drop for RunnerPollLease<'_> {
     fn drop(&mut self) {
         self.defer();
-        self.0.state.parent.register(Waker::noop());
+        drop(self.0.state.parent.take());
     }
 }

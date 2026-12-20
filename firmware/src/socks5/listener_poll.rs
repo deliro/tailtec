@@ -1,5 +1,5 @@
 use core::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     future::Future,
     marker::PhantomData,
     num::NonZeroU8,
@@ -8,7 +8,7 @@ use core::{
     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
 };
 
-use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex};
+use futures_util::task::AtomicWaker;
 
 pub const GROUP_SIZE: usize = 8;
 const GROUPS: usize = 9;
@@ -18,8 +18,8 @@ static OWNED: AtomicBool = AtomicBool::new(false);
 static READY: AtomicU32 = AtomicU32::new(0);
 // Only the service holding Dispatch writes these masks.
 static ACTIVE: [AtomicU8; GROUPS] = [const { AtomicU8::new(ALL_LANES) }; GROUPS];
-static PARENT: Mutex<CriticalSectionRawMutex, RefCell<Option<Waker>>> =
-    Mutex::new(RefCell::new(None));
+// Group timers can wake under the esp-rtos scheduler lock, just like network runners.
+static PARENT: AtomicWaker = AtomicWaker::new();
 
 struct Group(u32);
 
@@ -30,11 +30,7 @@ impl Group {
 
     fn wake(&self) {
         if READY.fetch_or(self.0, Ordering::Relaxed) & self.0 == 0 {
-            PARENT.lock(|parent| {
-                if let Some(waker) = parent.borrow().as_ref() {
-                    waker.wake_by_ref();
-                }
-            });
+            PARENT.wake();
         }
     }
 
@@ -50,7 +46,7 @@ impl Group {
             |_| {},
         );
         // SAFETY: The data pointer is valid forever. The group holds only an
-        // immutable mask and updates shared state through atomics and a mutex.
+        // immutable mask and updates shared state through atomic operations.
         unsafe { Waker::from_raw(RawWaker::new(core::ptr::from_ref(self).cast(), &VTABLE)) }
     }
 }
@@ -92,12 +88,9 @@ impl Dispatch {
     }
 
     pub fn start_poll(&self, parent: &Waker) {
-        PARENT.lock(|slot| {
-            let mut slot = slot.borrow_mut();
-            if slot.as_ref().is_none_or(|old| !old.will_wake(parent)) {
-                *slot = Some(parent.clone());
-            }
-        });
+        // Register before taking the ready mask so a concurrent wake either
+        // belongs to this batch or schedules the next one.
+        PARENT.register(parent);
         // Wakes caused during any group poll remain pending for the next turn.
         self.ready.set(READY.swap(0, Ordering::Relaxed));
     }
@@ -119,7 +112,7 @@ impl Drop for Dispatch {
     fn drop(&mut self) {
         // Old socket wakers can only mark a group ready. The parent must be
         // detached before a later SOCKS service can take ownership.
-        PARENT.lock(|slot| *slot.borrow_mut() = None);
+        drop(PARENT.take());
         OWNED.store(false, Ordering::Release);
     }
 }
@@ -273,15 +266,49 @@ mod tests {
         assert_eq!(run(), [71]);
         assert_eq!(run(), [0_usize; 0]);
 
+        // A single parent wake covers distinct groups in the next batch.
+        let first = dispatch.listener(0).ok_or("first listener missing")?;
+        let start = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            for listener in [first, last] {
+                let waker = listener.waker();
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    waker.wake_by_ref();
+                    waker.wake_by_ref();
+                });
+            }
+            start.wait();
+        });
+        assert_eq!(parent.0.load(Ordering::Relaxed), 3);
+        assert_eq!(run(), [0, 1, 2, 3, 64, 65, 66, 67, 68, 69, 70, 71]);
+        assert_eq!(run(), [0_usize; 0]);
+
+        // The next poll re-registers the parent after the wake was consumed.
+        last.waker().wake_by_ref();
+        assert_eq!(parent.0.load(Ordering::Relaxed), 4);
+        assert_eq!(run(), (64..72).collect::<std::vec::Vec<_>>());
+
         let stale = last.waker();
         drop(dispatch);
         stale.wake_by_ref();
-        assert_eq!(parent.0.load(Ordering::Relaxed), 2);
-        let _replacement = Dispatch::claim().ok_or("dispatch could not restart")?;
+        assert_eq!(parent.0.load(Ordering::Relaxed), 4);
+        let replacement = Dispatch::claim().ok_or("dispatch could not restart")?;
         assert_eq!(
             ACTIVE.last().map(|active| active.load(Ordering::Relaxed)),
             Some(ALL_LANES)
         );
+        let next_parent = Arc::new(Signal::default());
+        let next_waker = Waker::from(Arc::clone(&next_parent));
+        replacement.start_poll(&next_waker);
+        replacement
+            .listener(71)
+            .ok_or("replacement listener missing")?
+            .waker()
+            .wake_by_ref();
+        assert_eq!(next_parent.0.load(Ordering::Relaxed), 1);
+        assert_eq!(parent.0.load(Ordering::Relaxed), 4);
         Ok(())
     }
 }
