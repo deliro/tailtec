@@ -1,13 +1,14 @@
 use smoltcp::{
     iface::{
         Config, Interface, PollResult, SocketHandle, SocketSet, SocketStorage, TcpSplice,
-        TcpSpliceStatus,
+        TcpSpliceError, TcpSpliceStatus,
     },
     phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
     socket::tcp::{Socket, SocketBuffer, State},
     time::{Duration, Instant},
     wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Packet, TcpPacket},
 };
+use static_cell::ConstStaticCell;
 use std::collections::VecDeque;
 
 const PROXY: IpAddress = IpAddress::v4(192, 168, 1, 1);
@@ -106,22 +107,24 @@ impl<'a> Endpoint<'a> {
     }
 }
 
-fn socket() -> Socket<'static> {
-    let rx = Box::leak(Box::new([0; 2048]));
-    let tx = Box::leak(Box::new([0; 2048]));
+type SocketBuffers = [[u8; 2048]; 2];
+
+fn socket([rx, tx]: &mut SocketBuffers) -> Socket<'_> {
     Socket::new(
         SocketBuffer::new(&mut rx[..]),
         SocketBuffer::new(&mut tx[..]),
     )
 }
 
-fn connected_leg(
-    proxy: &mut Endpoint<'_>,
-    origin: &mut Endpoint<'_>,
+fn connected_leg<'proxy, 'origin>(
+    proxy: &mut Endpoint<'proxy>,
+    origin: &mut Endpoint<'origin>,
     local_port: u16,
+    proxy_buffers: &'proxy mut SocketBuffers,
+    origin_buffers: &'origin mut SocketBuffers,
 ) -> (SocketHandle, SocketHandle) {
-    let client = proxy.sockets.add(socket());
-    let server = origin.sockets.add(socket());
+    let client = proxy.sockets.add(socket(proxy_buffers));
+    let server = origin.sockets.add(socket(origin_buffers));
     origin.socket(server).listen(SPLICE_PORT).unwrap();
     origin.socket(server).set_nagle_enabled(false);
     proxy
@@ -160,18 +163,36 @@ fn queue_spliced(
 
 #[test]
 fn splice_and_normal_socket_both_progress_when_only_one_tx_slot_is_available() {
+    static SPLICE: ConstStaticCell<TcpSplice> = ConstStaticCell::new(TcpSplice::new());
     let mut left_storage = [SocketStorage::EMPTY; 2];
     let mut right_storage = [SocketStorage::EMPTY; 1];
     let mut left_peer_storage = [SocketStorage::EMPTY; 1];
     let mut right_peer_storage = [SocketStorage::EMPTY; 1];
+    let mut ordinary_buffers = [[0; 2048]; 2];
+    let mut left_buffers = [[0; 2048]; 2];
+    let mut right_buffers = [[0; 2048]; 2];
+    let mut sender_buffers = [[0; 2048]; 2];
+    let mut receiver_buffers = [[0; 2048]; 2];
     let mut left = Endpoint::new(PROXY, &mut left_storage);
     let mut right = Endpoint::new(PROXY, &mut right_storage);
     let mut left_peer = Endpoint::new(PEER, &mut left_peer_storage);
     let mut right_peer = Endpoint::new(PEER, &mut right_peer_storage);
-    let (left_handle, left_server) = connected_leg(&mut left, &mut left_peer, 49152);
-    let (right_handle, server) = connected_leg(&mut right, &mut right_peer, 49153);
+    let (left_handle, left_server) = connected_leg(
+        &mut left,
+        &mut left_peer,
+        49152,
+        &mut left_buffers,
+        &mut sender_buffers,
+    );
+    let (right_handle, server) = connected_leg(
+        &mut right,
+        &mut right_peer,
+        49153,
+        &mut right_buffers,
+        &mut receiver_buffers,
+    );
 
-    let splice = Box::leak(Box::new(TcpSplice::new()));
+    let splice = SPLICE.take();
     splice
         .attach(
             &mut left.iface,
@@ -185,7 +206,7 @@ fn splice_and_normal_socket_both_progress_when_only_one_tx_slot_is_available() {
     let now = Instant::from_millis(10);
     queue_spliced(&mut right_peer, &mut right, server, b"first", now);
 
-    let ordinary = left.sockets.add(socket());
+    let ordinary = left.sockets.add(socket(&mut ordinary_buffers));
     left.sockets
         .get_mut::<Socket>(ordinary)
         .connect(left.iface.context(), (PEER, ORDINARY_PORT), 49154)
@@ -221,4 +242,152 @@ fn splice_and_normal_socket_both_progress_when_only_one_tx_slot_is_available() {
     assert_eq!(splice.status(), TcpSpliceStatus::Active);
     left.iface.poll_maintenance(Instant::from_millis(120_011));
     assert_eq!(splice.status(), TcpSpliceStatus::TimedOut);
+    left.iface.detach_tcp_splice(left_handle);
+    right.iface.detach_tcp_splice(right_handle);
+}
+
+fn exchange(first: &mut Endpoint<'_>, second: &mut Endpoint<'_>, millis: i64) {
+    let now = Instant::from_millis(millis);
+    first.poll(now);
+    second.device.inbound.append(&mut first.device.outbound);
+    second.poll(now);
+    first.device.inbound.append(&mut second.device.outbound);
+}
+
+#[test]
+fn splice_waits_for_window_reopen_before_forwarding_final_byte_and_receipt() {
+    static SPLICE: ConstStaticCell<TcpSplice> = ConstStaticCell::new(TcpSplice::new());
+    let mut left_storage = [SocketStorage::EMPTY; 1];
+    let mut right_storage = [SocketStorage::EMPTY; 1];
+    let mut sender_storage = [SocketStorage::EMPTY; 1];
+    let mut receiver_storage = [SocketStorage::EMPTY; 1];
+    let mut left_buffers = [[0; 2048]; 2];
+    let mut right_buffers = [[0; 2048]; 2];
+    let mut sender_buffers = [[0; 2048]; 2];
+    let mut receiver_buffers = [[0; 2048]; 2];
+    let mut left = Endpoint::new(PROXY, &mut left_storage);
+    let mut right = Endpoint::new(PROXY, &mut right_storage);
+    let mut sender = Endpoint::new(PEER, &mut sender_storage);
+    let mut receiver = Endpoint::new(PEER, &mut receiver_storage);
+    let (left_handle, sender_handle) = connected_leg(
+        &mut left,
+        &mut sender,
+        49152,
+        &mut left_buffers,
+        &mut sender_buffers,
+    );
+    let (right_handle, receiver_handle) = connected_leg(
+        &mut right,
+        &mut receiver,
+        49153,
+        &mut right_buffers,
+        &mut receiver_buffers,
+    );
+
+    let prefix = [0x5a; 2048];
+    assert_eq!(
+        sender.socket(sender_handle).send_slice(&prefix),
+        Ok(prefix.len())
+    );
+    for millis in (10..100).step_by(5) {
+        exchange(&mut sender, &mut left, millis);
+    }
+    assert_eq!(left.socket(left_handle).recv_queue(), prefix.len());
+    assert_eq!(sender.socket(sender_handle).send_queue(), 0);
+
+    let mut body = [0; 2048];
+    assert_eq!(
+        left.socket(left_handle).recv_slice(&mut body),
+        Ok(body.len())
+    );
+    assert_eq!(body, prefix);
+    assert_eq!(right.socket(right_handle).send_slice(&body), Ok(body.len()));
+    for millis in (100..190).step_by(5) {
+        exchange(&mut right, &mut receiver, millis);
+    }
+    assert_eq!(right.socket(right_handle).send_queue(), 0);
+    assert_eq!(
+        receiver.socket(receiver_handle).recv_slice(&mut body),
+        Ok(body.len())
+    );
+    assert_eq!(body, prefix);
+    exchange(&mut right, &mut receiver, 190);
+    exchange(&mut right, &mut receiver, 191);
+
+    let splice = SPLICE.take();
+    assert_eq!(
+        splice.attach(
+            &mut left.iface,
+            &mut left.sockets,
+            left_handle,
+            &mut right.iface,
+            &mut right.sockets,
+            right_handle,
+        ),
+        Err(TcpSpliceError::NotQuiescent)
+    );
+    exchange(&mut left, &mut sender, 192);
+
+    splice
+        .attach(
+            &mut left.iface,
+            &mut left.sockets,
+            left_handle,
+            &mut right.iface,
+            &mut right.sockets,
+            right_handle,
+        )
+        .unwrap();
+
+    verify_spliced_tail_and_receipt(
+        &mut left,
+        &mut right,
+        &mut sender,
+        &mut receiver,
+        sender_handle,
+        receiver_handle,
+    );
+    left.iface.detach_tcp_splice(left_handle);
+    right.iface.detach_tcp_splice(right_handle);
+}
+
+fn verify_spliced_tail_and_receipt(
+    left: &mut Endpoint<'_>,
+    right: &mut Endpoint<'_>,
+    sender: &mut Endpoint<'_>,
+    receiver: &mut Endpoint<'_>,
+    sender_handle: SocketHandle,
+    receiver_handle: SocketHandle,
+) {
+    assert_eq!(sender.socket(sender_handle).send_slice(b"!"), Ok(1));
+    sender.socket(sender_handle).close();
+    for millis in 200..220 {
+        exchange(sender, left, millis);
+        exchange(right, receiver, millis);
+    }
+    let mut tail = [0];
+    assert_eq!(
+        receiver.socket(receiver_handle).recv_slice(&mut tail),
+        Ok(1)
+    );
+    assert_eq!(&tail, b"!");
+    assert_eq!(receiver.socket(receiver_handle).state(), State::CloseWait);
+
+    let receipt = b"received";
+    assert_eq!(
+        receiver.socket(receiver_handle).send_slice(receipt),
+        Ok(receipt.len())
+    );
+    receiver.socket(receiver_handle).close();
+    for millis in 220..250 {
+        exchange(receiver, right, millis);
+        exchange(left, sender, millis);
+    }
+    let mut reply = [0; 8];
+    assert_eq!(
+        sender.socket(sender_handle).recv_slice(&mut reply),
+        Ok(receipt.len())
+    );
+    assert_eq!(&reply, receipt);
+    assert_eq!(sender.socket(sender_handle).state(), State::TimeWait);
 }

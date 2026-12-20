@@ -903,7 +903,7 @@ impl<'a> Socket<'a> {
         self.state
     }
 
-    /// Returns whether TCP has drained both directions and sent its latest ACK.
+    /// Returns whether TCP has drained both directions and sent pending ACK and window updates.
     #[must_use]
     #[cfg(feature = "proto-ipv4")]
     pub fn is_splice_quiescent(&self) -> bool {
@@ -913,6 +913,7 @@ impl<'a> Socket<'a> {
             && self.tx_buffer.is_empty()
             && self.remote_last_seq == self.local_seq_no
             && self.remote_last_ack == Some(self.remote_seq_no)
+            && !self.window_to_update()
     }
 
     #[cfg(feature = "proto-ipv4")]
