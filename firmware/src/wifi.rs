@@ -1771,7 +1771,11 @@ async fn watch_clock(
     if let Some(clock) = clock {
         clock
             .maintain(
-                async || clock_sync::fetch_live(stack).await,
+                async || {
+                    clock_sync::fetch_live(stack).await.inspect_err(|error| {
+                        esp_println::println!("TAILTEC AUTO TIME REFRESH RETRY {}", error);
+                    })
+                },
                 |sample| {
                     map.refresh_clock(sample, sample.1.saturating_add(clock_refresh::MAX_AGE));
                     esp_println::println!("TAILTEC AUTO TIME REFRESHED");

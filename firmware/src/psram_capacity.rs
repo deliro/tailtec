@@ -2,6 +2,7 @@
 
 use core::{
     cell::RefCell,
+    future::Future,
     mem::MaybeUninit,
     pin::Pin,
     sync::atomic::{AtomicBool, Ordering::Relaxed},
@@ -29,12 +30,15 @@ const ALIGNMENT_BYTES: usize = ALIGNMENT - 1;
 const STATION_BYTES: usize = size_of::<StationResources>().next_multiple_of(ALIGNMENT);
 const OVERLAY_BYTES: usize = size_of::<OverlayResources>().next_multiple_of(ALIGNMENT);
 const LANES_BYTES: usize = LANE_BYTES * EXTRA_LANES;
-pub const BYTES: usize = STATION_BYTES + OVERLAY_BYTES + LANES_BYTES + ALIGNMENT_BYTES;
+const CLOCK_BYTES: usize = 8 * 1024;
+pub const BYTES: usize =
+    STATION_BYTES + OVERLAY_BYTES + LANES_BYTES + CLOCK_BYTES + ALIGNMENT_BYTES;
 
 static AVAILABLE: AtomicBool = AtomicBool::new(false);
 pub static STATION: Slot = Slot::new();
 pub static OVERLAY: Slot = Slot::new();
 pub static LANES: Slot = Slot::new();
+pub static CLOCK: Slot = Slot::new();
 
 #[allow(
     unsafe_code,
@@ -45,8 +49,14 @@ pub fn initialize(arena: &'static mut [u8]) -> Option<()> {
     let arena = arena.get_mut(alignment..)?;
     let (station, arena) = arena.split_at_mut_checked(STATION_BYTES)?;
     let (overlay, arena) = arena.split_at_mut_checked(OVERLAY_BYTES)?;
-    let lanes = arena.get_mut(..LANES_BYTES)?;
-    for (slot, bytes) in [(&STATION, station), (&OVERLAY, overlay), (&LANES, lanes)] {
+    let (lanes, arena) = arena.split_at_mut_checked(LANES_BYTES)?;
+    let clock = arena.get_mut(..CLOCK_BYTES)?;
+    for (slot, bytes) in [
+        (&STATION, station),
+        (&OVERLAY, overlay),
+        (&LANES, lanes),
+        (&CLOCK, clock),
+    ] {
         // SAFETY: MaybeUninit<u8> accepts every byte. No normal byte slice
         // remains, so writes of typed values may leave padding uninitialized.
         let bytes =
@@ -114,6 +124,18 @@ impl Lease {
     pub const fn storage(&mut self) -> &mut [MaybeUninit<u8>] {
         self.storage
     }
+
+    #[allow(
+        unsafe_code,
+        reason = "The async driver owns both the slot and the placement guard."
+    )]
+    pub async fn run<F: Future>(mut self, create: impl FnOnce() -> F) -> Option<F::Output> {
+        let mut placed = place_future(self.storage(), create)?;
+        // SAFETY: The guard drops the future in place before the owned lease
+        // can return the storage. Forgetting the driver also keeps the lease
+        // from returning that storage.
+        Some(unsafe { placed.pin() }.await)
+    }
 }
 
 impl Drop for Lease {
@@ -163,6 +185,15 @@ impl<T> Placed<'_, T> {
         // the caller retains this guard until the value is dropped in place.
         unsafe { Pin::new_unchecked(self.0) }
     }
+}
+
+// Construct the state directly in the slot without storing it in the driver.
+#[inline(never)]
+fn place_future<F: Future>(
+    bytes: &mut [MaybeUninit<u8>],
+    create: impl FnOnce() -> F,
+) -> Option<Placed<'_, F>> {
+    place(bytes, create())
 }
 
 impl<T> Drop for Placed<'_, T> {

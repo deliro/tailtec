@@ -110,11 +110,18 @@ pub async fn fetch(stack: Stack<'_>) -> FetchResult {
 }
 
 pub async fn fetch_live(stack: Stack<'_>) -> FetchResult {
+    #[cfg(feature = "xiao-psram-cap32")]
+    if let Some(slot) = crate::psram_capacity::CLOCK.lease() {
+        return slot
+            .run(|| fetch(stack))
+            .await
+            .ok_or("Roughtime refresh PSRAM size")?;
+    }
     allocate_live_probe(stack)?.await
 }
 
 // The startup fetch keeps its scratch in the station's startup future. The
-// live fetch only borrows heap while running alongside the map and proxy.
+// SRAM fallback borrows heap only while a live refresh is in progress.
 #[inline(never)]
 fn allocate_live_probe(
     stack: Stack<'_>,

@@ -36,7 +36,9 @@ pub mod system {
 mod psram_capacity;
 
 use core::{
+    cell::Cell,
     future::{Future as _, pending},
+    mem::ManuallyDrop,
     net::Ipv4Addr,
     pin::pin,
     task::{Context, Waker},
@@ -103,5 +105,49 @@ fn a_canceled_station_releases_the_expanded_socket_table_for_reuse() {
         let _overlay = psram_capacity::place(overlay.storage(), OverlayResources::new()).unwrap();
         // Both socket tables remain live while the test writes into the lane arena.
         lane.write(42);
+        check_live_probe_reuse();
     }
+    let polled = Cell::new(false);
+    let slot = psram_capacity::CLOCK.lease().unwrap();
+    let mut probe = Box::pin(slot.run(|| async {
+        polled.set(true);
+        pending::<()>().await;
+    }));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(probe.as_mut().poll(&mut context).is_pending());
+    assert!(polled.get());
+    // Model an abandoned driver without leaking the test allocation.
+    let probe = ManuallyDrop::new(probe);
+    assert!(std::panic::catch_unwind(|| psram_capacity::CLOCK.lease()).is_err());
+    drop(ManuallyDrop::into_inner(probe));
+    assert!(psram_capacity::CLOCK.lease().is_some());
+}
+
+fn check_live_probe_reuse() {
+    struct OnDrop<'a>(&'a Cell<u8>);
+
+    impl Drop for OnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get().saturating_add(1));
+        }
+    }
+
+    let drops = Cell::new(0);
+    let mut context = Context::from_waker(Waker::noop());
+    {
+        let slot = psram_capacity::CLOCK.lease().unwrap();
+        let mut probe = pin!(slot.run(|| async {
+            let _drop = OnDrop(&drops);
+            pending::<()>().await;
+        }));
+        assert!(probe.as_mut().poll(&mut context).is_pending());
+        assert_eq!(drops.get(), 0);
+    }
+    assert_eq!(drops.get(), 1);
+    let slot = psram_capacity::CLOCK.lease().unwrap();
+    let mut probe = pin!(slot.run(|| async { 42 }));
+    assert_eq!(
+        probe.as_mut().poll(&mut context),
+        core::task::Poll::Ready(Some(42))
+    );
 }
