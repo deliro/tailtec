@@ -62,6 +62,15 @@ pub const DEAD_PEER_TIMEOUT: u64 = KEEPALIVE_TIMEOUT + REKEY_TIMEOUT;
 pub const HANDSHAKE_INITIATION_LEN: usize = 148;
 /// Wire size of a handshake response message (type 2).
 pub const HANDSHAKE_RESPONSE_LEN: usize = 92;
+/// Wire size of a Tailscale hybrid initiation (type 1).
+pub const HYBRID_HANDSHAKE_INITIATION_LEN: usize = HANDSHAKE_INITIATION_LEN + ENCRYPTED_KEM_KEY_LEN;
+/// Wire size of a Tailscale hybrid response (type 2).
+pub const HYBRID_HANDSHAKE_RESPONSE_LEN: usize =
+    HANDSHAKE_RESPONSE_LEN + ENCRYPTED_KEM_CIPHERTEXT_LEN;
+/// ML-KEM-768 encapsulation key plus the Noise AEAD tag.
+pub(crate) const ENCRYPTED_KEM_KEY_LEN: usize = 1184 + 16;
+/// ML-KEM-768 ciphertext plus the Noise AEAD tag.
+pub(crate) const ENCRYPTED_KEM_CIPHERTEXT_LEN: usize = 1088 + 16;
 /// Wire size of a cookie reply message (type 3).
 pub const COOKIE_REPLY_LEN: usize = 64;
 /// Bytes of overhead on a transport message (type 4): 16 bytes of header

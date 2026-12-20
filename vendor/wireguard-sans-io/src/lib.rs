@@ -78,7 +78,7 @@ pub use crypto::chacha20::{ChaChaImpl, Scalar};
 pub use entropy::{EntropyError, EntropySource};
 pub use error::Error;
 pub use keys::{PresharedKey, PublicKey, StaticSecret};
-pub use message::{PacketKind, ip_packet_len, peek};
+pub use message::{PacketKind, ip_packet_len, peek, peek_tailscale};
 pub use time::{Now, Tai64N, Ticks};
 pub use tunnel::{
     Config, Encapsulated, PollOutput, Received, SendReason, Stats, Tunnel, padded_len,

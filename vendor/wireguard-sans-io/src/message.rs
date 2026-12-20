@@ -8,7 +8,9 @@
 
 use crate::Error;
 use crate::consts::{
-    COOKIE_REPLY_LEN, HANDSHAKE_INITIATION_LEN, HANDSHAKE_RESPONSE_LEN, TRANSPORT_OVERHEAD,
+    COOKIE_REPLY_LEN, ENCRYPTED_KEM_CIPHERTEXT_LEN, ENCRYPTED_KEM_KEY_LEN,
+    HANDSHAKE_INITIATION_LEN, HANDSHAKE_RESPONSE_LEN, HYBRID_HANDSHAKE_INITIATION_LEN,
+    HYBRID_HANDSHAKE_RESPONSE_LEN, TRANSPORT_OVERHEAD,
 };
 
 /// Message type byte of a handshake initiation.
@@ -20,18 +22,30 @@ pub const TYPE_COOKIE_REPLY: u8 = 3;
 /// Message type byte of transport data.
 pub const TYPE_TRANSPORT_DATA: u8 = 4;
 
-/// Bytes of `msg` covered by `mac1` (everything before the macs).
-const INIT_ALPHA_LEN: usize = HANDSHAKE_INITIATION_LEN - 32;
-const RESP_ALPHA_LEN: usize = HANDSHAKE_RESPONSE_LEN - 32;
+// This Tailscale bit is a routing hint. Both MACs cover the original header.
+const TAILSCALE_RETRY_BIT: u32 = 1 << 31;
 
-/// A parsed handshake initiation (type 1, 148 bytes).
+/// Whether a Tailscale hybrid handshake carries the retry routing hint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandshakeAttempt {
+    /// An initial handshake message.
+    Initial,
+    /// A retry initiation or the corresponding response.
+    Retry,
+}
+
+/// A parsed handshake initiation (type 1).
 #[derive(Debug)]
 pub struct HandshakeInitiation<'a> {
     /// The initiator's session index (`I_i`).
     pub sender_index: u32,
     /// Unencrypted ephemeral public key.
     pub ephemeral: &'a [u8; 32],
-    /// `Aead(κ, 0, S_pub_i, H)`: 32 + 16 bytes.
+    /// Encrypted ephemeral ML-KEM-768 encapsulation key in the hybrid protocol.
+    pub encrypted_kem: Option<&'a [u8; ENCRYPTED_KEM_KEY_LEN]>,
+    /// Tailscale retry routing hint.
+    pub attempt: HandshakeAttempt,
+    /// Encrypted static public key: 32 + 16 bytes.
     pub encrypted_static: &'a [u8; 48],
     /// `Aead(κ, 0, Timestamp(), H)`: 12 + 16 bytes.
     pub encrypted_timestamp: &'a [u8; 28],
@@ -45,7 +59,7 @@ pub struct HandshakeInitiation<'a> {
     pub beta: &'a [u8],
 }
 
-/// A parsed handshake response (type 2, 92 bytes).
+/// A parsed handshake response (type 2).
 #[derive(Debug)]
 pub struct HandshakeResponse<'a> {
     /// The responder's session index (`I_r`).
@@ -54,6 +68,10 @@ pub struct HandshakeResponse<'a> {
     pub receiver_index: u32,
     /// Unencrypted ephemeral public key.
     pub ephemeral: &'a [u8; 32],
+    /// Encrypted ML-KEM-768 ciphertext in the hybrid protocol.
+    pub encrypted_kem: Option<&'a [u8; ENCRYPTED_KEM_CIPHERTEXT_LEN]>,
+    /// Tailscale retry routing hint.
+    pub attempt: HandshakeAttempt,
     /// `Aead(κ, 0, ε, H)`: just the 16-byte tag.
     pub encrypted_nothing: &'a [u8; 16],
     /// First MAC.
@@ -117,21 +135,49 @@ fn le_u32(bytes: &[u8; 4]) -> u32 {
 /// [`Error::InvalidPacket`] for anything that is not a structurally valid
 /// WireGuard message.
 pub fn parse(datagram: &[u8]) -> Result<Packet<'_>, Error> {
+    parse_with_format(datagram, WireFormat::WireGuard)
+}
+
+/// Parse standard WireGuard or a Tailscale hybrid handshake.
+///
+/// The hybrid format accepts the retry hint on handshake messages. The
+/// hint and the packet length are unauthenticated until checked by the
+/// caller, and cannot select a peer's handshake protocol.
+///
+/// # Errors
+/// [`Error::InvalidPacket`] when the datagram has no supported wire format.
+pub fn parse_tailscale(datagram: &[u8]) -> Result<Packet<'_>, Error> {
+    parse_with_format(datagram, WireFormat::Tailscale)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WireFormat {
+    WireGuard,
+    Tailscale,
+}
+
+fn parse_with_format(datagram: &[u8], format: WireFormat) -> Result<Packet<'_>, Error> {
     let (type_word, _) = take::<4>(datagram)?;
-    // The first four bytes read as a little-endian u32 must equal the type
-    // byte: the three reserved bytes are required to be zero.
-    match le_u32(type_word) {
+    let header = le_u32(type_word);
+    let msg_type = header & !TAILSCALE_RETRY_BIT;
+    let attempt = if header == msg_type {
+        HandshakeAttempt::Initial
+    } else {
+        HandshakeAttempt::Retry
+    };
+    match msg_type {
         t if t == u32::from(TYPE_HANDSHAKE_INITIATION) => {
-            if datagram.len() != HANDSHAKE_INITIATION_LEN {
-                return Err(Error::InvalidPacket);
-            }
-            let alpha = datagram.get(..INIT_ALPHA_LEN).ok_or(Error::InvalidPacket)?;
-            let beta = datagram
-                .get(..INIT_ALPHA_LEN + 16)
-                .ok_or(Error::InvalidPacket)?;
+            let (alpha, beta) = handshake_mac_inputs(datagram)?;
             let rest = datagram.get(4..).ok_or(Error::InvalidPacket)?;
             let (sender, rest) = take::<4>(rest)?;
             let (ephemeral, rest) = take::<32>(rest)?;
+            let (encrypted_kem, rest) = take_kem(
+                datagram.len(),
+                HANDSHAKE_INITIATION_LEN,
+                rest,
+                format,
+                attempt,
+            )?;
             let (encrypted_static, rest) = take::<48>(rest)?;
             let (encrypted_timestamp, rest) = take::<28>(rest)?;
             let (mac1, rest) = take::<16>(rest)?;
@@ -142,6 +188,8 @@ pub fn parse(datagram: &[u8]) -> Result<Packet<'_>, Error> {
             Ok(Packet::HandshakeInitiation(HandshakeInitiation {
                 sender_index: le_u32(sender),
                 ephemeral,
+                encrypted_kem,
+                attempt,
                 encrypted_static,
                 encrypted_timestamp,
                 mac1,
@@ -151,17 +199,18 @@ pub fn parse(datagram: &[u8]) -> Result<Packet<'_>, Error> {
             }))
         }
         t if t == u32::from(TYPE_HANDSHAKE_RESPONSE) => {
-            if datagram.len() != HANDSHAKE_RESPONSE_LEN {
-                return Err(Error::InvalidPacket);
-            }
-            let alpha = datagram.get(..RESP_ALPHA_LEN).ok_or(Error::InvalidPacket)?;
-            let beta = datagram
-                .get(..RESP_ALPHA_LEN + 16)
-                .ok_or(Error::InvalidPacket)?;
+            let (alpha, beta) = handshake_mac_inputs(datagram)?;
             let rest = datagram.get(4..).ok_or(Error::InvalidPacket)?;
             let (sender, rest) = take::<4>(rest)?;
             let (receiver, rest) = take::<4>(rest)?;
             let (ephemeral, rest) = take::<32>(rest)?;
+            let (encrypted_kem, rest) = take_kem(
+                datagram.len(),
+                HANDSHAKE_RESPONSE_LEN,
+                rest,
+                format,
+                attempt,
+            )?;
             let (encrypted_nothing, rest) = take::<16>(rest)?;
             let (mac1, rest) = take::<16>(rest)?;
             let (mac2, rest) = take::<16>(rest)?;
@@ -172,6 +221,8 @@ pub fn parse(datagram: &[u8]) -> Result<Packet<'_>, Error> {
                 sender_index: le_u32(sender),
                 receiver_index: le_u32(receiver),
                 ephemeral,
+                encrypted_kem,
+                attempt,
                 encrypted_nothing,
                 mac1,
                 mac2,
@@ -179,7 +230,7 @@ pub fn parse(datagram: &[u8]) -> Result<Packet<'_>, Error> {
                 beta,
             }))
         }
-        t if t == u32::from(TYPE_COOKIE_REPLY) => {
+        t if header == t && t == u32::from(TYPE_COOKIE_REPLY) => {
             if datagram.len() != COOKIE_REPLY_LEN {
                 return Err(Error::InvalidPacket);
             }
@@ -196,7 +247,7 @@ pub fn parse(datagram: &[u8]) -> Result<Packet<'_>, Error> {
                 encrypted_cookie,
             }))
         }
-        t if t == u32::from(TYPE_TRANSPORT_DATA) => {
+        t if header == t && t == u32::from(TYPE_TRANSPORT_DATA) => {
             if datagram.len() < TRANSPORT_OVERHEAD {
                 return Err(Error::InvalidPacket);
             }
@@ -211,6 +262,34 @@ pub fn parse(datagram: &[u8]) -> Result<Packet<'_>, Error> {
         }
         _ => Err(Error::InvalidPacket),
     }
+}
+
+fn take_kem<const N: usize>(
+    datagram_len: usize,
+    standard_len: usize,
+    rest: &[u8],
+    format: WireFormat,
+    attempt: HandshakeAttempt,
+) -> Result<(Option<&[u8; N]>, &[u8]), Error> {
+    if datagram_len == standard_len && attempt == HandshakeAttempt::Initial {
+        return Ok((None, rest));
+    }
+    if format == WireFormat::Tailscale && datagram_len == standard_len.saturating_add(N) {
+        let (encrypted_kem, rest) = take(rest)?;
+        return Ok((Some(encrypted_kem), rest));
+    }
+    Err(Error::InvalidPacket)
+}
+
+fn handshake_mac_inputs(datagram: &[u8]) -> Result<(&[u8], &[u8]), Error> {
+    let len = datagram.len();
+    let alpha = datagram
+        .get(..len.checked_sub(32).ok_or(Error::InvalidPacket)?)
+        .ok_or(Error::InvalidPacket)?;
+    let beta = datagram
+        .get(..len.checked_sub(16).ok_or(Error::InvalidPacket)?)
+        .ok_or(Error::InvalidPacket)?;
+    Ok((alpha, beta))
 }
 
 /// A cheap routing summary of a datagram, for callers that manage many
@@ -250,7 +329,19 @@ pub enum PacketKind {
 /// # Errors
 /// [`Error::InvalidPacket`] as for [`parse`].
 pub fn peek(datagram: &[u8]) -> Result<PacketKind, Error> {
-    Ok(match parse(datagram)? {
+    Ok(packet_kind(parse(datagram)?))
+}
+
+/// Classify a standard WireGuard or Tailscale hybrid datagram for routing.
+///
+/// # Errors
+/// [`Error::InvalidPacket`] as for [`parse_tailscale`].
+pub fn peek_tailscale(datagram: &[u8]) -> Result<PacketKind, Error> {
+    Ok(packet_kind(parse_tailscale(datagram)?))
+}
+
+fn packet_kind(packet: Packet<'_>) -> PacketKind {
+    match packet {
         Packet::HandshakeInitiation(m) => PacketKind::HandshakeInitiation {
             sender_index: m.sender_index,
         },
@@ -265,7 +356,7 @@ pub fn peek(datagram: &[u8]) -> Result<PacketKind, Error> {
             receiver_index: m.receiver_index,
             counter: m.counter,
         },
-    })
+    }
 }
 
 /// Write a message header (type byte + three zero reserved bytes).
@@ -381,14 +472,19 @@ pub fn write_transport_header(
 }
 
 /// The two 16-byte MAC slots at the tail of a handshake message, mutable,
-/// plus the `alpha`/`beta` lengths. Works for both initiation (148) and
-/// response (92) messages.
+/// plus the `alpha`/`beta` lengths for a standard or hybrid handshake.
 ///
 /// # Errors
 /// [`Error::InvalidPacket`] if `msg` is not handshake-message sized.
 pub fn mac_slots(msg: &mut [u8]) -> Result<MacSlots<'_>, Error> {
     let len = msg.len();
-    if len != HANDSHAKE_INITIATION_LEN && len != HANDSHAKE_RESPONSE_LEN {
+    if !matches!(
+        len,
+        HANDSHAKE_INITIATION_LEN
+            | HANDSHAKE_RESPONSE_LEN
+            | HYBRID_HANDSHAKE_INITIATION_LEN
+            | HYBRID_HANDSHAKE_RESPONSE_LEN
+    ) {
         return Err(Error::InvalidPacket);
     }
     let beta_len = len.checked_sub(16).ok_or(Error::Internal)?;
@@ -508,6 +604,65 @@ mod tests {
             }
             other => panic!("wrong variant {other:?}"),
         }
+    }
+
+    #[test]
+    fn tailscale_hybrid_handshakes_have_the_published_layout() {
+        let mut init = vec![0u8; HYBRID_HANDSHAKE_INITIATION_LEN];
+        init[..8].copy_from_slice(&[1, 0, 0, 128, 7, 0, 0, 0]);
+        init[8..40].fill(1);
+        init[40..1240].fill(2);
+        init[1240..1288].fill(3);
+        init[1288..1316].fill(4);
+        init[1316..1332].fill(5);
+        init[1332..1348].fill(6);
+        let Packet::HandshakeInitiation(msg) = parse_tailscale(&init).unwrap() else {
+            panic!("expected a hybrid initiation")
+        };
+        assert_eq!(msg.sender_index, 7);
+        assert_eq!(msg.attempt, HandshakeAttempt::Retry);
+        assert_eq!(msg.ephemeral, &[1; 32]);
+        assert_eq!(msg.encrypted_kem, Some(&[2; 1200]));
+        assert_eq!(msg.encrypted_static, &[3; 48]);
+        assert_eq!(msg.encrypted_timestamp, &[4; 28]);
+        assert_eq!(msg.mac1, &[5; 16]);
+        assert_eq!(msg.mac2, &[6; 16]);
+        assert_eq!(msg.alpha, &init[..1316]);
+        assert_eq!(msg.beta, &init[..1332]);
+        assert_eq!(
+            peek_tailscale(&init).unwrap(),
+            PacketKind::HandshakeInitiation { sender_index: 7 }
+        );
+        assert!(parse(&init).is_err());
+        assert!(parse_tailscale(&init[..1347]).is_err());
+
+        let mut response = vec![0u8; HYBRID_HANDSHAKE_RESPONSE_LEN];
+        response[..12].copy_from_slice(&[2, 0, 0, 0, 9, 0, 0, 0, 7, 0, 0, 0]);
+        response[12..44].fill(1);
+        response[44..1148].fill(2);
+        response[1148..1164].fill(3);
+        response[1164..1180].fill(4);
+        response[1180..1196].fill(5);
+        let Packet::HandshakeResponse(msg) = parse_tailscale(&response).unwrap() else {
+            panic!("expected a hybrid response")
+        };
+        assert_eq!(msg.attempt, HandshakeAttempt::Initial);
+        assert_eq!(msg.ephemeral, &[1; 32]);
+        assert_eq!(msg.encrypted_kem, Some(&[2; 1104]));
+        assert_eq!(msg.encrypted_nothing, &[3; 16]);
+        assert_eq!(msg.mac1, &[4; 16]);
+        assert_eq!(msg.mac2, &[5; 16]);
+        assert_eq!(msg.alpha, &response[..1164]);
+        assert_eq!(msg.beta, &response[..1180]);
+        assert_eq!(
+            peek_tailscale(&response).unwrap(),
+            PacketKind::HandshakeResponse {
+                sender_index: 9,
+                receiver_index: 7
+            }
+        );
+        assert!(parse(&response).is_err());
+        assert!(parse_tailscale(&response[..1195]).is_err());
     }
 
     #[test]
