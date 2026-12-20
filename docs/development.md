@@ -376,6 +376,10 @@ caffeinate -i python3 -B -u scripts/socks-endurance.py \
 
 ## XIAO ESP32-S3 без дисплея
 
+На XIAO проверены административные команды и перезагрузка по USB. Сквозные проверки SOCKS5 и удалённой консоли с официальным клиентом Tailscale v1.106.5 пока не проходят по прямому пути (direct) и через DERP.
+
+Прошивка сообщает версию возможностей `152`, которая в Tailscale означает поддержку гибридного рукопожатия WireGuard. Встроенная библиотека `wireguard-sans-io` 1.0.0 реализует только классическое рукопожатие WireGuard. Это возможная причина сбоя в сквозных проверках. [Версии возможностей Tailscale](https://github.com/tailscale/tailscale/blob/main/tailcfg/tailcfg.go), [описание гибридного рукопожатия](https://tailscale.com/docs/concepts/post-quantum-cryptography), [документация wireguard-sans-io](https://docs.rs/crate/wireguard-sans-io/latest/source/README.md).
+
 ### Административные команды
 
 Задайте при сборке XIAO `TAILTEC_ADMIN_TOKEN_SHA256` как SHA-256 от 32 случайных байт. Прошивка хранит только хеш. Если переменная отсутствует, административные команды по USB и TCP отключены. Создавайте отдельный токен для каждой ноды и храните его в каталоге с ограниченным доступом.
@@ -439,7 +443,7 @@ python3 scripts/tailtec-admin.py --tailnet 100.64.0.10 \
 
 Встроенные пароли находятся в ELF и в упакованном образе. Храните весь каталог `target/headless-xiao` в закрытом месте. Сборка по умолчанию использует профиль `heltec` с UART и OLED.
 
-Для рабочей XIAO с 64 соединениями используйте профиль `xiao-proxy-net` в команде сборки и в пути к ELF. В примере выше, внутри той же оболочки с профилями Wi-Fi, выполните сборку следующей командой.
+Профиль `xiao-proxy-net` с `xiao-psram-adaptive-cap64` резервирует ресурсы для 64 одновременных SOCKS5-соединений. Нагрузочная проверка этой ёмкости на XIAO ещё предстоит. Для сборки используйте ту же оболочку с профилями Wi-Fi.
 
 ```sh
 (cd firmware && ESP_HAL_CONFIG_DATA_CACHE_LINE_SIZE=64B cargo +esp build \
