@@ -376,13 +376,27 @@ caffeinate -i python3 -B -u scripts/socks-endurance.py \
 
 ## XIAO ESP32-S3 без дисплея
 
-С официальным клиентом Tailscale v1.106.5 на XIAO прошли проверки `status`, `memory` и `reboot` с аутентификацией через tailnet. По прямому пути SOCKS5 проверена передача 128 КиБ на поток в каждом направлении с проверкой SHA-256 при одном и четырёх одновременных потоках. Через DERP подтверждён ответ на приветствие SOCKS5. Административные команды и перезагрузка также проверены по USB.
+На штатном образе `xiao-cap64` проверены аутентифицированные административные команды по USB и через tailnet с официальным клиентом Tailscale v1.106.5. В перечень проверок вошли `status`, `memory` и `reboot`. По прямому пути SOCKS5 проверена передача 128 КиБ на поток в каждом направлении с проверкой SHA-256 при одном и четырёх одновременных потоках.
+
+После потери Wi-Fi и восстановления сети нода снова приняла SOCKS5-запрос через 71,9 с в стендовом прогоне. По пути через DERP внешний HTTPS-запрос через SOCKS5 вернул HTTP 200 и ожидаемое тело ответа. После DERP проверен возврат на прямой путь.
 
 Хостовые тесты с закреплённой версией Tailscale v1.106.5 проверяют совместимость гибридных реализаций WireGuard на Go и Rust/C в обеих ролях, смену ключей и обмен пакетами IPv4.
 
+Штатная сборка планирует обновление доверенного времени через 12 часов. При ошибке попытка повторяется через минуту, а прежнее время считается пригодным в течение 24 часов от последней успешной синхронизации.
+
+За 390,854 с отдельного прогона диагностической сборки с ускоренным обновлением времени зафиксировали три успешных обновления доверенного времени и три смены ключей сессии WireGuard. Через SOCKS5 успешно завершились 649 запросов GET и 349 запросов PUT. В этом прогоне, до последующих исправлений, зафиксировали четыре преждевременных разрыва соединений и один усечённый PUT.
+
+### Нагрузка на штатный образ
+
+За 901,648 с на штатном `xiao-cap64` проверили содержимое файлов по 128 КиБ после 959 GET и 825 PUT через SOCKS5. В первые 16,356 с один GET и один PUT превысили общий тайм-аут `curl` в 5 с при лимите подключения 3 с. Ещё один PUT завершился ошибкой отправки. Причину трёх ошибок не установили. После этого до конца прогона запросы завершались без ошибок.
+
+Нода отработала без перезагрузок, управляющий CLI отвечал на контрольные запросы. Свободная внутренняя куча составила 29 700 байт перед нагрузкой, 9 336 байт при контрольном замере под нагрузкой и 29 512 байт после. После прогона у CPU0 оставалось 6 972 байта нетронутого стека, все слоты SOCKS5 были свободны.
+
+При обычной нагрузке за отдельный прогон длительностью 180,717 с через SOCKS5 завершились 27 GET и 27 PUT по 128 КиБ. После каждой успешной пары стенд выдерживал паузу в 6 с, тайм-аут каждого запроса составлял 30 с. Ошибок клиента и сервера или несовпадений содержимого не было.
+
 ### Проверка 64 соединений
 
-На XIAO с прошивкой `97e0a3d` прошли три раунда по 60 секунд с 64 одновременными SOCKS5-соединениями от одного разрешённого пира. В каждом раунде 65-я попытка подключения ожидала свободного слота и завершалась успешно на том же клиентском сокете после его освобождения. После отказа при подключении к LAN-серверу прокси принял следующее соединение, пока 63 ранее открытых продолжали работать.
+На XIAO с диагностической сборкой `97e0a3d` прошли три раунда по 60 секунд с 64 одновременными SOCKS5-соединениями от одного разрешённого пира. В каждом раунде 65-я попытка подключения ожидала свободного слота и завершалась успешно на том же клиентском сокете после его освобождения. После отказа при подключении к LAN-серверу прокси принял следующее соединение, пока 63 ранее открытых продолжали работать.
 
 Всего проверено по 1 966 080 байт в каждом направлении. Максимальный интервал между подтверждёнными обменами в одном потоке составил 3,367 с. Зафиксированы две смены ключей сессии WireGuard. В выборках под нагрузкой свободная внутренняя куча составляла 37 004–40 412 байт, нетронутый остаток стека CPU0 составил 8 832 байта. Проверку проводили с Wi-Fi на CPU1 и штатными очередями. Диагностическую трассировку включили для этого испытания.
 
@@ -390,11 +404,46 @@ caffeinate -i python3 -B -u scripts/socks-endurance.py \
 
 Задайте при сборке XIAO `TAILTEC_ADMIN_TOKEN_SHA256` как SHA-256 от 32 случайных байт. Прошивка хранит только хеш. Если переменная отсутствует, административные команды по USB и TCP отключены. Создавайте отдельный токен для каждой ноды и храните его в каталоге с ограниченным доступом.
 
+Команды создают файл при первой настройке и повторно используют существующий токен. Каталог и файл должны принадлежать текущему пользователю и быть доступны только ему. Файл должен содержать одну строку из 64 шестнадцатеричных цифр. При ошибке прав, чтения или формата подготовка хеша прерывается.
+
 ```sh
-umask 077
-mkdir -p -m 700 .tailtec-private
-(set -C; python3 -c 'import secrets; print(secrets.token_hex(32))' > .tailtec-private/owner-token)
-export TAILTEC_ADMIN_TOKEN_SHA256=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(bytes.fromhex(sys.stdin.read())).hexdigest())' < .tailtec-private/owner-token)
+unset TAILTEC_ADMIN_TOKEN_SHA256 &&
+TAILTEC_ADMIN_TOKEN_SHA256=$(
+  umask 077
+  python3 - <<'PY'
+import hashlib
+import os
+import re
+import secrets
+import stat
+
+def require_private(fd, path, expected_type):
+    info = os.fstat(fd)
+    if not expected_type(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise SystemExit(f"{path}: expected a private path owned by the current user")
+
+os.makedirs(".tailtec-private", mode=0o700, exist_ok=True)
+private_dir = os.open(".tailtec-private", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+require_private(private_dir, ".tailtec-private", stat.S_ISDIR)
+read_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+try:
+    token_fd = os.open("owner-token", read_flags, dir_fd=private_dir)
+except FileNotFoundError:
+    create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    new_token = os.open("owner-token", create_flags, 0o600, dir_fd=private_dir)
+    with os.fdopen(new_token, "w", encoding="ascii") as output:
+        print(secrets.token_hex(32), file=output)
+    token_fd = os.open("owner-token", read_flags, dir_fd=private_dir)
+os.close(private_dir)
+
+with os.fdopen(token_fd, "rb") as owner_file:
+    require_private(owner_file.fileno(), ".tailtec-private/owner-token", stat.S_ISREG)
+    token = owner_file.read(67).removesuffix(b"\n").removesuffix(b"\r")
+if re.fullmatch(rb"[0-9a-fA-F]{64}", token) is None:
+    raise SystemExit(".tailtec-private/owner-token: expected 64 hexadecimal digits")
+print(hashlib.sha256(bytes.fromhex(token.decode("ascii"))).hexdigest())
+PY
+) && export TAILTEC_ADMIN_TOKEN_SHA256
 ```
 
 Соберите и прошейте XIAO, затем вызовите `status`, `reboot` или `wifi-set` через `tailtec-admin.py`. Команды одинаковы для `--usb` и `--tailnet`. Клиент запрашивает токен и пароль Wi-Fi без эха. Для автоматизации передайте файл через `--token-stdin`. USB-клиент использует последовательный порт macOS или Linux.
@@ -419,12 +468,48 @@ python3 scripts/tailtec-admin.py --tailnet 100.64.0.10 \
 
 Удалённая консоль слушает TCP 1081 только в tailnet. Клиент сверяет IPv4 и `--node-id` с текущей картой локального Tailscale до подключения и перед отправкой запроса. При отсутствии совпадения, интерфейса или прав на привязку соединение завершается без передачи токена и пароля Wi-Fi. Поддерживаются macOS с `utun` и Linux с `tailscale0` и `ip`. Текущий транспорт ноды выбирает узел владельца среди имеющих доступ к SOCKS5. Клиенту нужны правила доступа на оба TCP-порта ноды, 1080 и 1081. Для стендовых сценариев со старыми однобайтовыми USB-командами предусмотрен профиль `xiao-legacy-diagnostics`. Он разрешает эти команды без токена и предназначен для стенда с доверенным физическим доступом.
 
+### Аудит зависимостей XIAO
+
+Проверка `xiao-cap64` обнаружила три записи RUSTSEC. `crypto-bigint 0.5.5` (RUSTSEC-2026-0387) закреплён зависимостями TLS и P-256. Запись для `curve25519-dalek 4.1.3` (RUSTSEC-2026-0620) относится к AVX-512, а в сборке Xtensa используется последовательная реализация. `rsa 0.9.10` (RUSTSEC-2023-0071) используется только для проверки подписей TLS открытым ключом. Функциональные хост-тесты с `rsa 0.10` прошли, а проверка стека для обеих плат не подтвердила достаточный запас, поэтому в релизе сохранена версия `0.9.10`. Процедурный макрос `paste` и библиотека `unsafe-libyaml` для обработки конфигурации на хосте помечены как неподдерживаемые зависимости сборки.
+
+```sh
+cargo deny --locked --manifest-path firmware/Cargo.toml --target xtensa-esp32s3-none-elf \
+  --no-default-features --features xiao-cap64 check advisories
+```
+
 ### Сборка XIAO
 
-Профиль `headless-xiao` поддерживает до четырёх встроенных Wi-Fi-профилей WPA2. Имя сети должно занимать 1–32 байта в UTF-8. Пароль должен занимать 8–63 байта в UTF-8 или состоять из 64 шестнадцатеричных цифр. Передайте первую сеть в `TAILTEC_WIFI_SSID` и `TAILTEC_WIFI_PASSWORD`, дополнительные пары используют суффиксы `_2`, `_3` и `_4`. Если задаёте одну переменную пары, задайте и вторую. Пример для zsh на macOS запрашивает пароли без эха и оставляет переменные в дочерней оболочке. Чтобы пропустить дополнительный профиль, оставьте его имя пустым. Для сборки без встроенных Wi-Fi-профилей задайте только `TAILTEC_ADMIN_TOKEN_SHA256` и выполните те же команды сборки и прошивки без ввода профилей.
+Для штатной сборки с управлением используйте профиль `xiao-proxy-net` и набор возможностей `xiao-cap64`. Он рассчитан на 64 одновременных SOCKS5-соединения от выбранного разрешённого пира, Wi-Fi на CPU1 и PSRAM XIP. Выполните команды ниже из корня проекта в zsh, в той же оболочке, в которой подготовили `TAILTEC_ADMIN_TOKEN_SHA256`.
+
+Скрипт ниже собирает образ без встроенных Wi-Fi-профилей. После установки на новую плату задайте профиль командой `wifi-set` по USB и проверьте `profile=saved` через `status`. При обновлении установщик сохраняет уже записанные на плате профили, которые нода загрузит при запуске. [Административные команды](#административные-команды).
 
 ```zsh
-. .tools/export-esp.sh
+. .tools/export-esp.sh || exit
+(
+  : "${TAILTEC_ADMIN_TOKEN_SHA256:?Сначала подготовьте хеш токена владельца}"
+  export TAILTEC_ADMIN_TOKEN_SHA256
+  for TAILTEC_SUFFIX in '' _2 _3 _4; do
+    unset "TAILTEC_WIFI_SSID$TAILTEC_SUFFIX" "TAILTEC_WIFI_PASSWORD$TAILTEC_SUFFIX"
+  done
+  umask 077
+  export CARGO_TARGET_DIR="$PWD/target/headless-xiao"
+  (cd firmware && ESP_HAL_CONFIG_DATA_CACHE_LINE_SIZE=64B cargo +esp build \
+    --profile xiao-proxy-net --locked --no-default-features --features xiao-cap64) || exit
+  TAILTEC_ELF="$CARGO_TARGET_DIR/xtensa-esp32s3-none-elf/xiao-proxy-net/tailtec-firmware"
+  python3 scripts/check-xtensa-stack.py --require-standby --require-control-map \
+    --require-hybrid-wireguard --require-station-recovery --require-clock-refresh "$TAILTEC_ELF" || exit
+  python3 scripts/direct-boot.py pack "$TAILTEC_ELF" "$CARGO_TARGET_DIR/tailtec-direct.bin"
+)
+```
+
+На холодном старте плата подбирает задержку для Octal PSRAM 80 МГц, проверяет 8 МиБ и сверяет исполняемый образ перед переносом инструкций и констант в PSRAM. В USB-журнале успешному запуску соответствуют `TAILTEC PSRAM OCTAL 80`, `TAILTEC PSRAM FULL TEST`, `TAILTEC XIP verified` и `TAILTEC WIFI AFFINITY task=1 application=0`. При неудачной калибровке прошивка возвращается к 40 МГц.
+
+#### Вариант на 32 соединения со встроенными Wi-Fi-профилями
+
+Для XIAO также можно собрать образ `xiao-psram-cap32` с одним или несколькими встроенными Wi-Fi-профилями WPA2. Имя сети должно занимать 1–32 байта в UTF-8. Пароль должен занимать 8–63 байта в UTF-8 или состоять из 64 шестнадцатеричных цифр. Пример для zsh запрашивает до четырёх профилей, вводит пароли без эха и собирает образ в той же дочерней оболочке. Чтобы пропустить дополнительный профиль, оставьте его имя пустым. Для работы только в режиме прокси выполните `unset TAILTEC_ADMIN_TOKEN_SHA256` перед сборкой.
+
+```zsh
+. .tools/export-esp.sh || exit
 (
   umask 077
   for TAILTEC_SUFFIX in '' _2 _3 _4; do
@@ -439,7 +524,7 @@ python3 scripts/tailtec-admin.py --tailnet 100.64.0.10 \
     export "TAILTEC_WIFI_SSID$TAILTEC_SUFFIX=$TAILTEC_PROFILE_SSID"
     export "TAILTEC_WIFI_PASSWORD$TAILTEC_SUFFIX=$TAILTEC_PROFILE_PASSWORD"
   done
-  export CARGO_TARGET_DIR="$PWD/target/headless-xiao"
+  export CARGO_TARGET_DIR="$PWD/target/headless-xiao-cap32"
   (cd firmware && cargo +esp build --profile xiao-proxy --locked --no-default-features --features xiao-psram-cap32,xiao-memory-diagnostics) || exit
   TAILTEC_ELF="$CARGO_TARGET_DIR/xtensa-esp32s3-none-elf/xiao-proxy/tailtec-firmware"
   python3 scripts/check-xtensa-stack.py --require-standby --require-control-map "$TAILTEC_ELF" || exit
@@ -447,26 +532,19 @@ python3 scripts/tailtec-admin.py --tailnet 100.64.0.10 \
 )
 ```
 
-Встроенные пароли находятся в ELF и в упакованном образе. Храните весь каталог `target/headless-xiao` в закрытом месте. Сборка по умолчанию использует профиль `heltec` с UART и OLED.
+Встроенные пароли находятся в ELF и в упакованном образе. Храните весь каталог `target/headless-xiao-cap32` в закрытом месте.
 
-Профиль `xiao-proxy-net` с `xiao-psram-adaptive-cap64` обслуживает до 64 одновременных SOCKS5-соединений от выбранного разрешённого пира. Для сборки используйте ту же оболочку с профилями Wi-Fi.
+#### Установка по USB
 
-```sh
-(cd firmware && ESP_HAL_CONFIG_DATA_CACHE_LINE_SIZE=64B cargo +esp build \
-  --profile xiao-proxy-net --locked --no-default-features \
-  --features xiao-psram-adaptive-cap64,xiao-memory-diagnostics,xiao-route-scratch,xiao-wg-hot-iram,xiao-wg-fast-rounds,xiao-wifi-cpu1,xiao-psram-xip,xiao-psram-80,xiao-word-dataplane,xiao-egress-candidates,embassy-net/tailtec-udp-stack-audit) || exit
-```
-
-При проверке ELF добавьте `--require-station-recovery` к `--require-standby --require-control-map`. На холодном старте плата подбирает задержку для Octal PSRAM 80 МГц, проверяет 8 МиБ и сверяет исполняемый образ перед переносом инструкций и констант в PSRAM. В USB-журнале успешному запуску соответствуют `TAILTEC PSRAM OCTAL 80`, `TAILTEC PSRAM FULL TEST`, `TAILTEC XIP verified` и `TAILTEC WIFI AFFINITY task=1 application=0`. При неудачной калибровке прошивка возвращается к 40 МГц.
-
-Для установки на XIAO подключите кабель к разъёму USB платы. Укажите её последовательный порт и образ, упакованный из выбранного профиля XIAO. Из корня репозитория в zsh выполните:
+Подключите кабель к разъёму USB платы и укажите её последовательный порт. Команда из корня репозитория в zsh использует штатный образ. Для варианта на 32 соединения укажите `target/headless-xiao-cap32/tailtec-direct.bin` в `XIAO_IMAGE`.
 
 ```zsh
 IFS= read -r 'XIAO_PORT?Порт XIAO: ' || exit
 umask 077
 XIAO_BACKUP="$(mktemp -d target/xiao-install.XXXXXXXX)/backup"
+XIAO_IMAGE=target/headless-xiao/tailtec-direct.bin
 .tools/esptool/bin/python scripts/direct-boot.py install \
-  --port "$XIAO_PORT" --backup "$XIAO_BACKUP" target/headless-xiao/tailtec-direct.bin
+  --port "$XIAO_PORT" --backup "$XIAO_BACKUP" "$XIAO_IMAGE"
 ```
 
 После сверки нажмите RESET. Для ручного входа в загрузчик удерживайте BOOT, кратко нажмите RESET, отпустите BOOT и запустите установщик с `--before no_reset`.
@@ -476,7 +554,7 @@ XIAO_BACKUP="$(mktemp -d target/xiao-install.XXXXXXXX)/backup"
 Для первоначальной регистрации или после отзыва доступа временно соберите USB-вариант, добавив `xiao-legacy-diagnostics` к флагам штатной сборки. Храните временный и штатный образы в отдельных защищённых каталогах, чтобы затем установить штатный. Стендовые команды принимаются от любого подключённого USB-хоста. Во время регистрации держите плату на доверенном USB-хосте и под своим физическим контролем.
 
 1. Установите временный образ. Для уже установленной ноды используйте `direct-boot.py install` с новым каталогом резервной копии. Этот режим сохраняет ключи и Wi-Fi-профили. На чистой плате этот же установщик создаст начальную разметку.
-2. Дождитесь DHCP. Если нет сохранённого или встроенного Wi-Fi-профиля, задайте его через USB командой `tailtec-admin.py … wifi-set` и дождитесь `profile=saved`.
+2. Если профиль Wi-Fi ещё не настроен, задайте его командой `wifi-set` по USB и дождитесь `profile=saved`. Дождитесь получения адреса по DHCP.
 3. Закройте монитор USB. Сохраните ссылку для входа в новый закрытый файл.
 
 ```sh
