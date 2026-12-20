@@ -13,7 +13,7 @@ use embassy_time::{Duration, Instant, with_timeout};
 use tailtec_core::{
     disco::{Channel, Message, TRANSACTION_BYTES, is_discovery},
     virtual_ip::TunnelPort,
-    wireguard::{EntropySource, Ingress, MAX_DATAGRAM_BYTES, Source},
+    wireguard::{EntropySource, Ingress, MAX_DATAGRAM_BYTES, Source, is_handshake_datagram},
 };
 
 use super::{
@@ -309,14 +309,13 @@ impl ReceiveState {
         }
 
         let ip = *source.ip();
-        let under_load = match input {
-            [1 | 2, 0, 0, 0, ..] => {
-                let Some(under_load) = self.rate.allow(ip) else {
-                    return Ok(None);
-                };
-                under_load
-            }
-            _ => false,
+        let under_load = if is_handshake_datagram(input) {
+            let Some(under_load) = self.rate.allow(ip) else {
+                return Ok(None);
+            };
+            under_load
+        } else {
+            false
         };
         let [a, b, c, d] = ip.octets();
         let [p1, p2] = source.port().to_be_bytes();

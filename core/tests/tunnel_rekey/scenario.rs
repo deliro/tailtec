@@ -335,18 +335,30 @@ impl Link<'_> {
     }
 }
 
-async fn scenario(mode: tunnel::Mode) {
+#[allow(
+    clippy::too_many_lines,
+    reason = "The two TCP stacks, their maps and the route share one test lifetime."
+)]
+async fn scenario(mode: tunnel::Mode, capability_version: u32) {
     let anchor = Instant::now();
     let live = map::LiveMap::new();
-    let client_node = node(2, CLIENT);
-    let server_node = node(1, SERVER);
+    let client_map_node = || Node {
+        capability_version,
+        ..node(2, CLIENT)
+    };
+    let server_map_node = || Node {
+        capability_version,
+        ..node(1, SERVER)
+    };
+    let client_node = client_map_node();
+    let server_node = server_map_node();
     let mut client_map = MapSnapshot::new();
     client_map
-        .apply(policy(node(2, CLIENT), node(1, SERVER), u16::MAX))
+        .apply(policy(client_map_node(), server_map_node(), u16::MAX))
         .unwrap();
     let mut server_map = MapSnapshot::new();
     server_map
-        .apply(policy(node(1, SERVER), node(2, CLIENT), SERVER_PORT))
+        .apply(policy(server_map_node(), client_map_node(), SERVER_PORT))
         .unwrap();
     let mut client_link = VirtualIp::new();
     let mut server_link = VirtualIp::new();
@@ -414,7 +426,7 @@ async fn scenario(mode: tunnel::Mode) {
     link.initial_handshake();
     MockDriver::get().advance(Duration::from_millis(179_950));
     live.publish(
-        policy(node(1, SERVER), node(2, CLIENT), SERVER_PORT),
+        policy(server_map_node(), client_map_node(), SERVER_PORT),
         &server_node.key,
         (TIME, anchor),
     )
@@ -516,7 +528,9 @@ fn verify_live_policy(config: tunnel::Config<'_>, server: &mut Peer, local_key: 
 #[test]
 fn two_real_tcp_lanes_recover_after_authenticated_wireguard_rekey() {
     for mode in [tunnel::Mode::Direct, tunnel::Mode::Derp] {
-        run(scenario(mode));
+        for capability_version in [151, 152] {
+            run(scenario(mode, capability_version));
+        }
     }
 }
 

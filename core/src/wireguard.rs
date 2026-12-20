@@ -19,21 +19,60 @@ macro_rules! protocol_call {
 
 pub use echo::{EchoProbe, echo_reply};
 pub use wireguard_sans_io::{
-    ChaChaImpl, Encapsulated, EntropyError, EntropySource, Now, PollOutput, Scalar, Ticks,
+    ChaChaImpl, Encapsulated, EntropyError, EntropySource, Now, PacketKind, PollOutput, Scalar,
+    Ticks, peek_tailscale,
 };
 
 #[cfg(feature = "wireguard-traffic")]
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::{net::Ipv4Addr, num::NonZeroU16};
-use wireguard_sans_io::{Config, PublicKey, Received, StaticSecret, Tunnel};
+use wireguard_sans_io::{
+    Config, HandshakeProtocol, PublicKey, Received, StaticSecret, Tunnel,
+    consts::{HANDSHAKE_INITIATION_LEN, HYBRID_HANDSHAKE_INITIATION_LEN, TRANSPORT_OVERHEAD},
+};
 
 use crate::netmap::MapSnapshot;
 
+// Tailscale tailcfg capability version for hybrid WireGuard support.
+const HYBRID_CAPABILITY_VERSION: u32 = 152;
 const MTU: u16 = 1280;
 /// Largest encrypted transport datagram for this tunnel MTU.
-pub const MAX_TRANSPORT_DATAGRAM_BYTES: usize = (MTU as usize).saturating_add(32);
+pub const MAX_TRANSPORT_DATAGRAM_BYTES: usize = (MTU as usize).saturating_add(TRANSPORT_OVERHEAD);
 /// Capacity for a transport datagram or a Tailscale hybrid handshake.
-pub const MAX_DATAGRAM_BYTES: usize = 1348;
+pub const MAX_DATAGRAM_BYTES: usize = HYBRID_HANDSHAKE_INITIATION_LEN;
+
+const fn protocol_for_peer(capability_version: u32) -> HandshakeProtocol {
+    if capability_version >= HYBRID_CAPABILITY_VERSION {
+        HandshakeProtocol::TailscaleHybrid
+    } else {
+        HandshakeProtocol::WireGuard
+    }
+}
+
+/// Recognize a handshake for ingress rate limiting and diagnostics.
+#[must_use]
+pub fn is_handshake_datagram(datagram: &[u8]) -> bool {
+    matches!(datagram, [1 | 2, ..])
+        && matches!(
+            peek_tailscale(datagram),
+            Ok(PacketKind::HandshakeInitiation { .. } | PacketKind::HandshakeResponse { .. })
+        )
+}
+
+/// Check the shape of an initiation against the peer's authenticated map
+/// capability. `WireGuard` must still authenticate the datagram.
+#[must_use]
+pub fn is_handshake_initiation_for(datagram: &[u8], capability_version: u32) -> bool {
+    let len = match protocol_for_peer(capability_version) {
+        HandshakeProtocol::WireGuard => HANDSHAKE_INITIATION_LEN,
+        HandshakeProtocol::TailscaleHybrid => HYBRID_HANDSHAKE_INITIATION_LEN,
+    };
+    datagram.len() == len
+        && matches!(
+            peek_tailscale(datagram),
+            Ok(PacketKind::HandshakeInitiation { .. })
+        )
+}
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum Error {
@@ -133,6 +172,7 @@ pub type Peer = PeerWithBackend<Scalar>;
 
 pub struct PeerWithBackend<B: ChaChaImpl> {
     tunnel: Tunnel<Backend<B>>,
+    handshake_protocol: HandshakeProtocol,
     local_ip: Ipv4Addr,
     remote_ip: Ipv4Addr,
     local_key: [u8; 32],
@@ -205,19 +245,21 @@ impl<B: ChaChaImpl> PeerWithBackend<B> {
         if map.node().is_none_or(|node| node.key != local_key) {
             return Err(Error::PeerUnavailable);
         }
-        let peer_key = map
+        let peer = map
             .peer_for_ipv4(peer_ip, now.unix_secs)
-            .ok_or(Error::PeerUnavailable)?
-            .key;
-        let mut config = Config::new(static_key, PublicKey::from_bytes(peer_key));
+            .ok_or(Error::PeerUnavailable)?;
+        let handshake_protocol = protocol_for_peer(peer.capability_version);
+        let mut config = Config::new(static_key, PublicKey::from_bytes(peer.key));
         config.mtu = NonZeroU16::new(MTU);
-        let tunnel = Tunnel::<Backend<B>>::with_backend(config)?;
+        let tunnel =
+            Tunnel::<Backend<B>>::with_backend_and_handshake_protocol(config, handshake_protocol)?;
         Ok(finish(Self {
             tunnel,
+            handshake_protocol,
             local_ip,
             remote_ip: peer_ip,
             local_key,
-            remote_key: peer_key,
+            remote_key: peer.key,
             #[cfg(feature = "wireguard-traffic")]
             traffic: None,
         }))
@@ -250,7 +292,10 @@ impl<B: ChaChaImpl> PeerWithBackend<B> {
             && map.node().is_some_and(|node| node.key == self.local_key)
             && map
                 .peer_for_ipv4(self.remote_ip, now.unix_secs)
-                .is_some_and(|node| node.key == self.remote_key)
+                .is_some_and(|node| {
+                    node.key == self.remote_key
+                        && protocol_for_peer(node.capability_version) == self.handshake_protocol
+                })
     }
 
     /// Start a handshake without an inner packet when a peer needs a new session.
@@ -318,7 +363,11 @@ impl<B: ChaChaImpl> PeerWithBackend<B> {
         if !self.is_current(map, now) {
             return Err(Error::PeerUnavailable);
         }
-        if datagram.len() > MAX_TRANSPORT_DATAGRAM_BYTES {
+        if datagram.len() > MAX_TRANSPORT_DATAGRAM_BYTES
+            && (self.handshake_protocol != HandshakeProtocol::TailscaleHybrid
+                || datagram.len() != HYBRID_HANDSHAKE_INITIATION_LEN
+                || !matches!(datagram, [1, ..]))
+        {
             return Err(Error::InvalidPacket);
         }
         let (remote, under_load) = match source {

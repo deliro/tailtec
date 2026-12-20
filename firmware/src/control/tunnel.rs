@@ -14,7 +14,7 @@ use tailtec_core::{
     map_poll::LocalNetworkInfo,
     netmap::MapSnapshot,
     virtual_ip::{Error as QueueError, TunnelPort},
-    wireguard::Encapsulated,
+    wireguard::{Encapsulated, Now},
 };
 
 #[cfg(feature = "xiao-tcp-stage-diagnostics")]
@@ -217,18 +217,27 @@ impl Config<'_> {
         if self.local_ip != peer.local_ip() || self.selected() != peer.peer_ip() {
             return Err("TCP tunnel peer");
         }
-        self.check_key(peer.key())
+        self.check_binding(peer.key(), |map, now| peer.is_current(map, now))
     }
 
     fn check_key(self, key: &[u8; 32]) -> Result<(), &'static str> {
+        self.check_binding(key, |map, now| {
+            map.local_ipv4(now.unix_secs) == Some(self.local_ip)
+                && map
+                    .peer_for_ipv4(self.selected(), now.unix_secs)
+                    .is_some_and(|peer| &peer.key == key)
+        })
+    }
+
+    fn check_binding(
+        self,
+        key: &[u8; 32],
+        is_current: impl FnOnce(&MapSnapshot, Now) -> bool,
+    ) -> Result<(), &'static str> {
         let now = self.live.clock(self.time, clock);
         self.live
             .with_snapshot(|map| {
-                if map.local_ipv4(now.unix_secs) != Some(self.local_ip)
-                    || map
-                        .peer_for_ipv4(self.selected(), now.unix_secs)
-                        .is_none_or(|peer| &peer.key != key)
-                {
+                if !is_current(map, now) {
                     return Err("TCP tunnel peer");
                 }
                 self.permits(map, key, now.unix_secs)

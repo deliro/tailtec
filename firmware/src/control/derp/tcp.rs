@@ -21,6 +21,8 @@ use tailtec_core::{
 #[cfg(feature = "xiao-tcp-stage-diagnostics")]
 use crate::tcp_diagnostics::{Stage, record};
 use crate::{control::direct::Standby, network_status::Path, traffic};
+#[cfg(feature = "xiao-tcp-stage-diagnostics")]
+use tailtec_core::wireguard::is_handshake_datagram;
 
 use super::{
     Admission, FRAME_PAYLOAD_BYTES, HardwareEntropy, PROBE_TIMEOUT, RelayProbe, STANDBY_RECONNECT,
@@ -600,10 +602,10 @@ impl RelayProbe<'_> {
             Received::Packet { sender, data } => {
                 #[cfg(feature = "xiao-tcp-stage-diagnostics")]
                 if config.activity.is_some() {
-                    let ingress = match data {
-                        [1 | 2, 0, 0, 0, ..] => Some(Stage::DerpHandshake),
-                        _ if is_service_payload(data) => Some(Stage::DerpTransport),
-                        _ => None,
+                    let ingress = if is_handshake_datagram(data) {
+                        Some(Stage::DerpHandshake)
+                    } else {
+                        is_service_payload(data).then_some(Stage::DerpTransport)
                     };
                     if let Some(stage) = ingress {
                         record(stage);

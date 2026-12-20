@@ -29,7 +29,8 @@ use tailtec_core::{
     virtual_ip::TunnelPort,
     wireguard::{
         EchoProbe, Encapsulated, EntropySource, Error, Ingress, MAX_DATAGRAM_BYTES,
-        MAX_TRANSPORT_DATAGRAM_BYTES, Source, echo_reply,
+        MAX_TRANSPORT_DATAGRAM_BYTES, PacketKind, Source, echo_reply, is_handshake_initiation_for,
+        peek_tailscale,
     },
 };
 use x25519_dalek::StaticSecret;
@@ -863,7 +864,12 @@ impl RelayProbe<'_> {
             return Ok(Admission::Ignore);
         };
         let discovery = is_discovery(data);
-        let needs_session = data.starts_with(&[1, 0, 0, 0]) || is_service_payload(data);
+        let service_payload = is_service_payload(data);
+        let needs_session = service_payload
+            || matches!(
+                peek_tailscale(data),
+                Ok(PacketKind::HandshakeInitiation { .. })
+            );
         // DERP authenticates the sender and WireGuard verifies the plaintext.
         // A discovery ping only gets a pong and never evicts the chosen peer.
         if !(discovery || needs_session && activity.idle_since().is_some()) {
@@ -878,6 +884,12 @@ impl RelayProbe<'_> {
                 let Some(node) = map.peer(sender) else {
                     return Ok(Admission::Ignore);
                 };
+                if !discovery
+                    && !service_payload
+                    && !is_handshake_initiation_for(data, node.capability_version)
+                {
+                    return Ok(Admission::Ignore);
+                }
                 let ip = node.addresses.as_slice().iter().find_map(|prefix| {
                     let IpAddr::V4(ip) = prefix.address() else {
                         return None;

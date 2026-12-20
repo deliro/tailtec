@@ -1,17 +1,26 @@
 #![allow(clippy::disallowed_macros, clippy::unwrap_used, clippy::panic)]
 
-use core::net::{IpAddr, Ipv4Addr};
+use core::{
+    net::{IpAddr, Ipv4Addr},
+    num::NonZeroU32,
+};
 
 #[cfg(feature = "wireguard-traffic")]
 use tailtec_core::wireguard::Traffic;
 use tailtec_core::{
-    netmap::{Destination, FilterRule, IpPrefix, IpRange, MapSnapshot, MapUpdate, Node, Rules},
+    netmap::{
+        Destination, FilterRule, IpPrefix, IpRange, MapSnapshot, MapUpdate, Node, PeerPatch, Rules,
+    },
     wireguard::{
         EchoProbe, Encapsulated, Error, Ingress, MAX_DATAGRAM_BYTES, Now, Peer, PollOutput, Source,
         echo_reply,
     },
 };
-use wireguard_sans_io::{StaticSecret, testing::DeterministicRng};
+use wireguard_sans_io::{
+    StaticSecret,
+    consts::{HANDSHAKE_INITIATION_LEN, HYBRID_HANDSHAKE_INITIATION_LEN},
+    testing::DeterministicRng,
+};
 
 const NOW: Now = Now::new(400_000_000, 1_700_000_000, 0);
 
@@ -171,6 +180,62 @@ fn peer_initialization_preserves_existing_storage_on_invalid_map_binding() {
     let peer = slot.as_ref().unwrap();
     assert_eq!(peer.peer_ip(), address(2));
     assert!(peer.is_current(&snapshot, NOW));
+}
+
+#[test]
+fn capability_change_with_same_key_requires_a_new_hybrid_session() {
+    let mut snapshot = map(1, 2);
+    let mut peer = Peer::new(&snapshot, [1; 32], address(2), NOW).unwrap();
+    let remote_map = map(2, 1);
+    let mut remote = Peer::new(&remote_map, [2; 32], address(1), NOW).unwrap();
+    let mut entropy = DeterministicRng::new(1);
+    let mut remote_entropy = DeterministicRng::new(2);
+    let mut wire = [0; MAX_DATAGRAM_BYTES];
+    let mut reply = [0; MAX_DATAGRAM_BYTES];
+    let classic = remote
+        .start_handshake(&remote_map, NOW, &mut wire, &mut remote_entropy)
+        .unwrap()
+        .unwrap();
+    assert_eq!(classic.len(), HANDSHAKE_INITIATION_LEN);
+
+    let mut update = MapUpdate::default();
+    update
+        .peers_changed_patch
+        .try_push(PeerPatch {
+            id: 2,
+            capability_version: NonZeroU32::new(152),
+            ..PeerPatch::default()
+        })
+        .unwrap();
+    snapshot.apply(update).unwrap();
+    let remote_key = node(2).key;
+    assert_eq!(peer.key(), &remote_key);
+    assert!(!peer.is_current(&snapshot, NOW));
+    assert!(matches!(
+        peer.start_handshake(&snapshot, NOW, &mut reply, &mut entropy),
+        Err(Error::PeerUnavailable)
+    ));
+
+    peer.rebind(&snapshot, [1; 32], address(2), NOW).unwrap();
+    let from_remote = Source::Derp {
+        sender: &remote_key,
+    };
+    assert!(
+        peer.decapsulate(
+            &snapshot,
+            NOW,
+            from_remote,
+            classic,
+            &mut reply,
+            &mut entropy
+        )
+        .is_err()
+    );
+    let hybrid = peer
+        .start_handshake(&snapshot, NOW, &mut reply, &mut entropy)
+        .unwrap()
+        .unwrap();
+    assert_eq!(hybrid.len(), HYBRID_HANDSHAKE_INITIATION_LEN);
 }
 
 #[test]

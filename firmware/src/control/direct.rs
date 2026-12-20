@@ -24,7 +24,7 @@ use tailtec_core::{
     virtual_ip::TunnelPort,
     wireguard::{
         EchoProbe, Encapsulated, EntropyError, EntropySource, Error, Ingress, MAX_DATAGRAM_BYTES,
-        Now, PollOutput, Source, echo_reply,
+        Now, PollOutput, Source, echo_reply, is_handshake_datagram,
     },
 };
 use zeroize::Zeroizing;
@@ -518,14 +518,13 @@ impl<'a> DirectProbe<'a> {
         rate: &mut HandshakeRate,
     ) -> Result<Option<Result<Ingress<'output>, Error>>, &'static str> {
         let ip = *remote.ip();
-        let under_load = match data {
-            [1 | 2, 0, 0, 0, ..] => {
-                let Some(under_load) = rate.allow(ip) else {
-                    return Ok(None);
-                };
-                under_load
-            }
-            _ => false,
+        let under_load = if is_handshake_datagram(data) {
+            let Some(under_load) = rate.allow(ip) else {
+                return Ok(None);
+            };
+            under_load
+        } else {
+            false
         };
         let [a, b, c, d] = ip.octets();
         let [p1, p2] = remote.port().to_be_bytes();
