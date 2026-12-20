@@ -391,3 +391,122 @@ fn verify_spliced_tail_and_receipt(
     assert_eq!(&reply, receipt);
     assert_eq!(sender.socket(sender_handle).state(), State::TimeWait);
 }
+
+#[test]
+fn retransmitted_syn_keeps_its_socket_when_an_earlier_listener_opens() {
+    let mut client_storage = [SocketStorage::EMPTY; 1];
+    let mut server_storage = [SocketStorage::EMPTY; 2];
+    let mut client_buffers = [[0; 2048]; 2];
+    let mut first_buffers = [[0; 2048]; 2];
+    let mut second_buffers = [[0; 2048]; 2];
+    let mut client = Endpoint::new(PEER, &mut client_storage);
+    let mut server = Endpoint::new(PROXY, &mut server_storage);
+
+    let client_handle = client.sockets.add(socket(&mut client_buffers));
+    let first = server.sockets.add(socket(&mut first_buffers));
+    let second = server.sockets.add(socket(&mut second_buffers));
+    server.socket(second).listen(SPLICE_PORT).unwrap();
+    client
+        .sockets
+        .get_mut::<Socket>(client_handle)
+        .connect(client.iface.context(), (PROXY, SPLICE_PORT), 49152)
+        .unwrap();
+
+    exchange(&mut client, &mut server, 0);
+    let delayed_syn_ack = client.device.inbound.pop_front().unwrap();
+    assert_eq!(server.socket(second).state(), State::SynReceived);
+
+    // Reopen the earlier lane while SYN-ACK is delayed and let the client retry.
+    server.socket(first).listen(SPLICE_PORT).unwrap();
+    client.poll(Instant::from_millis(1000));
+    assert_eq!(client.device.outbound.len(), 1);
+    server.device.inbound.append(&mut client.device.outbound);
+    server.poll(Instant::from_millis(1000));
+    assert_eq!(server.socket(second).state(), State::SynReceived);
+
+    // The client may receive the original SYN-ACK before the response to its retry.
+    client.device.inbound.push_back(delayed_syn_ack);
+    exchange(&mut client, &mut server, 1001);
+    for packet in &client.device.inbound {
+        let ip = Ipv4Packet::new_checked(packet).unwrap();
+        assert!(
+            !TcpPacket::new_checked(ip.payload()).unwrap().rst(),
+            "the original SYN-ACK must not cause a reset"
+        );
+    }
+    assert_eq!(client.socket(client_handle).state(), State::Established);
+    assert_eq!(server.socket(second).state(), State::Established);
+
+    let greeting = [5, 1, 0];
+    assert_eq!(
+        client.socket(client_handle).send_slice(&greeting),
+        Ok(greeting.len())
+    );
+    exchange(&mut client, &mut server, 1002);
+    let mut received = [0; 3];
+    assert_eq!(
+        server.socket(second).recv_slice(&mut received),
+        Ok(greeting.len())
+    );
+    assert_eq!(received, greeting);
+    let selection = [5, 0];
+    assert_eq!(
+        server.socket(second).send_slice(&selection),
+        Ok(selection.len())
+    );
+    exchange(&mut server, &mut client, 1003);
+    let mut method = [0; 2];
+    assert_eq!(
+        client.socket(client_handle).recv_slice(&mut method),
+        Ok(selection.len())
+    );
+    assert_eq!(method, selection);
+    assert_eq!(server.socket(first).state(), State::Listen);
+}
+
+#[test]
+fn same_tuple_returns_to_listener_after_time_wait_expires() {
+    let mut client_storage = [SocketStorage::EMPTY; 1];
+    let mut server_storage = [SocketStorage::EMPTY; 2];
+    let mut client_buffers = [[0; 2048]; 2];
+    let mut first_buffers = [[0; 2048]; 2];
+    let mut second_buffers = [[0; 2048]; 2];
+    let mut client = Endpoint::new(PROXY, &mut client_storage);
+    let mut server = Endpoint::new(PEER, &mut server_storage);
+
+    let first = server.sockets.add(socket(&mut first_buffers));
+    let local_port = 49152;
+    let (client_handle, second) = connected_leg(
+        &mut client,
+        &mut server,
+        local_port,
+        &mut client_buffers,
+        &mut second_buffers,
+    );
+    server.socket(second).close();
+    exchange(&mut server, &mut client, 10);
+    assert_eq!(client.socket(client_handle).state(), State::CloseWait);
+    client.socket(client_handle).close();
+    exchange(&mut client, &mut server, 11);
+    exchange(&mut client, &mut server, 12);
+    assert_eq!(server.socket(second).state(), State::TimeWait);
+    assert_eq!(client.socket(client_handle).state(), State::Closed);
+
+    server.socket(first).listen(SPLICE_PORT).unwrap();
+    client
+        .sockets
+        .get_mut::<Socket>(client_handle)
+        .connect(client.iface.context(), (PEER, SPLICE_PORT), local_port)
+        .unwrap();
+    exchange(&mut client, &mut server, 13);
+    assert_eq!(server.socket(first).state(), State::Listen);
+    assert_eq!(server.socket(second).state(), State::TimeWait);
+    assert_eq!(client.socket(client_handle).state(), State::SynSent);
+
+    server.poll(Instant::from_millis(20_000));
+    assert_eq!(server.socket(second).state(), State::Closed);
+    exchange(&mut client, &mut server, 20_001);
+    exchange(&mut client, &mut server, 20_002);
+    assert_eq!(server.socket(first).state(), State::Established);
+    assert_eq!(client.socket(client_handle).state(), State::Established);
+}

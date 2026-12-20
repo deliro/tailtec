@@ -37,15 +37,33 @@ impl InterfaceInner {
             return None;
         }
 
-        for tcp_socket in sockets
+        let mut tcp_sockets = sockets
             .items_mut()
-            .filter_map(|i| Socket::downcast_mut(&mut i.socket))
-        {
-            if tcp_socket.accepts(self, &ip_repr, &tcp_repr) {
-                return tcp_socket
-                    .process(self, &ip_repr, &tcp_repr)
-                    .map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
-            }
+            .filter_map(|item| Socket::downcast_mut(&mut item.socket));
+        let accepts = |socket: &&mut Socket<'_>| socket.accepts(self, &ip_repr, &tcp_repr);
+        let selected = if tcp_repr.control == TcpControl::Syn && tcp_repr.ack_number.is_none() {
+            // A listener can match a retransmitted SYN addressed to an existing
+            // socket. Keep the first listener as a fallback while looking for
+            // the exact tuple, including one still in TIME-WAIT.
+            let mut listener = None;
+            tcp_sockets
+                .filter(accepts)
+                .find_map(|socket| {
+                    if socket.is_listening() {
+                        listener.get_or_insert(socket);
+                        None
+                    } else {
+                        Some(socket)
+                    }
+                })
+                .or(listener)
+        } else {
+            tcp_sockets.find(accepts)
+        };
+        if let Some(socket) = selected {
+            return socket
+                .process(self, &ip_repr, &tcp_repr)
+                .map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
         }
 
         if tcp_repr.control == TcpControl::Rst
