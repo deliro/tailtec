@@ -1,11 +1,13 @@
 """Loopback and clock tests for continuous two-way SOCKS5 load."""
 
 import asyncio
+from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from importlib.util import module_from_spec, spec_from_file_location
-from io import BytesIO
+from io import BytesIO, StringIO
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
@@ -37,6 +39,30 @@ class Recorder:
 
     def write(self, event, **fields):
         self.rows.append({"event": event, **fields})
+
+
+class CommandLineTests(TestCase):
+    def test_saturation_events_use_the_command_line_event_loop(self):
+        async def lane(runner, _name, state):
+            runner.change_activity(state, 1)
+            await runner.stop.wait()
+            runner.change_activity(state, -1)
+            state.totals["verified_bytes"] = state.size
+
+        with TemporaryDirectory() as directory, redirect_stdout(StringIO()):
+            journal = Path(directory) / "saturation.jsonl"
+            args = [
+                "--proxy", "127.0.0.1", "--lan", "127.0.0.1", "--station", "127.0.0.2",
+                "--journal", str(journal), "--duration", "0.25",
+                "--upload-flows", "1", "--download-flows", "1", "--min-lane-occupancy", "0.01",
+            ]
+            with patch.object(SATURATION.Saturation, "lane", lane), patch.object(SATURATION.THROUGHPUT, "emit"):
+                status = SATURATION.main(args)
+            rows = [json.loads(line) for line in journal.read_text().splitlines()]
+
+        self.assertEqual(status, 0)
+        self.assertEqual(rows[-1]["stop_reason"], "duration_complete")
+        self.assertFalse(any(row["event"] == "worker_error" for row in rows))
 
 
 class ScheduleTests(TestCase):

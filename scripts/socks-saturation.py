@@ -569,7 +569,12 @@ def main(argv=None):
             args.pace_ms = 0
             # Route events from this loaded copy of the throughput harness into the evidence file.
             THROUGHPUT.emit = recorder.write
-            return asyncio.run(Saturation(args, recorder, endurance).run())
+
+            async def run():
+                # Python 3.9 binds Event to its loop when the Event is constructed.
+                return await Saturation(args, recorder, endurance).run()
+
+            return asyncio.run(run())
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(str(error), file=sys.stderr)
         return 1
