@@ -12,9 +12,9 @@ mod common;
 use common::{Clock, new_pair, new_pair_with};
 use wireguard_sans_io::testing::DeterministicRng;
 use wireguard_sans_io::{
-    Config, CookieChecker, Encapsulated, Error, HandshakeGate, HandshakeProtocol, PollOutput,
-    Received, SendReason, StaticSecret, Tunnel, consts, ip_packet_len, peek,
-    transport_datagram_len,
+    Config, CookieChecker, Encapsulated, EntropyError, EntropySource, Error, HandshakeGate,
+    HandshakeProtocol, PollOutput, Received, SendReason, StaticSecret, Tunnel, consts,
+    ip_packet_len, peek, transport_datagram_len,
 };
 
 #[test]
@@ -131,6 +131,94 @@ fn hybrid_cookie_gate_accepts_the_authenticated_retry() {
         a.decapsulate(now, remote, false, response, &mut outbound, &mut rng),
         Ok(Received::HandshakeComplete)
     ));
+}
+
+#[test]
+fn hybrid_initiation_can_restart_after_entropy_failure() {
+    struct FailingKemEntropy<'a>(&'a mut DeterministicRng);
+
+    impl EntropySource for FailingKemEntropy<'_> {
+        fn fill(&mut self, buf: &mut [u8]) -> Result<(), EntropyError> {
+            if buf.len() == 64 {
+                return Err(EntropyError);
+            }
+            self.0.fill(buf)
+        }
+    }
+
+    let mut rng = DeterministicRng::new(0x7681);
+    let a_key = StaticSecret::generate(&mut rng).unwrap();
+    let b_key = StaticSecret::generate(&mut rng).unwrap();
+    let a_pub = a_key.public_key();
+    let b_pub = b_key.public_key();
+    let protocol = HandshakeProtocol::TailscaleHybrid;
+    let mut a = Tunnel::with_handshake_protocol(Config::new(a_key, b_pub), protocol).unwrap();
+    let mut b = Tunnel::with_handshake_protocol(Config::new(b_key, a_pub), protocol).unwrap();
+    let now = Clock::new().now();
+    let mut wire = [0xAA; consts::HYBRID_HANDSHAKE_INITIATION_LEN];
+    let mut reply = [0; consts::HYBRID_HANDSHAKE_RESPONSE_LEN];
+
+    assert_eq!(
+        a.initiate_handshake(now, &mut wire, &mut FailingKemEntropy(&mut rng)),
+        Err(Error::EntropyFailure)
+    );
+    assert_eq!(wire, [0xAA; consts::HYBRID_HANDSHAKE_INITIATION_LEN]);
+    assert_eq!(a.stats().handshakes_initiated, 0);
+
+    let init = a.initiate_handshake(now, &mut wire, &mut rng).unwrap();
+    let Received::Reply(response) = b
+        .decapsulate(now, b"", false, init, &mut reply, &mut rng)
+        .unwrap()
+    else {
+        panic!("responder did not accept the recovered initiation")
+    };
+    assert!(matches!(
+        a.decapsulate(now, b"", false, response, &mut wire, &mut rng),
+        Ok(Received::HandshakeComplete)
+    ));
+}
+
+#[test]
+fn peers_configured_with_different_handshakes_reject_both_initiations() {
+    let mut rng = DeterministicRng::new(0x7682);
+    let a_key = StaticSecret::generate(&mut rng).unwrap();
+    let b_key = StaticSecret::generate(&mut rng).unwrap();
+    let a_pub = a_key.public_key();
+    let b_pub = b_key.public_key();
+    let mut hybrid = Tunnel::with_handshake_protocol(
+        Config::new(a_key, b_pub),
+        HandshakeProtocol::TailscaleHybrid,
+    )
+    .unwrap();
+    let mut standard = Tunnel::new(Config::new(b_key, a_pub)).unwrap();
+    let mut clock = Clock::new();
+    let now = clock.now();
+    let mut outbound = [0; consts::HYBRID_HANDSHAKE_INITIATION_LEN];
+    let mut reply = [0; consts::HYBRID_HANDSHAKE_RESPONSE_LEN];
+
+    let init = hybrid
+        .initiate_handshake(now, &mut outbound, &mut rng)
+        .unwrap();
+    assert!(matches!(
+        standard.decapsulate(now, b"", false, init, &mut reply, &mut rng),
+        Err(Error::InvalidPacket)
+    ));
+    let init = standard
+        .initiate_handshake(now, &mut outbound, &mut rng)
+        .unwrap();
+    assert!(matches!(
+        hybrid.decapsulate(now, b"", false, init, &mut reply, &mut rng),
+        Err(Error::InvalidPacket)
+    ));
+    assert_eq!(hybrid.stats().handshakes_responded, 0);
+    assert_eq!(standard.stats().handshakes_responded, 0);
+    let now = clock.advance(consts::REKEY_TIMEOUT + consts::REKEY_TIMEOUT_JITTER_MAX);
+    let PollOutput::Send(retry, SendReason::HandshakeRetransmit) =
+        hybrid.poll(now, &mut outbound, &mut rng).unwrap()
+    else {
+        panic!("expected the hybrid peer to retry")
+    };
+    assert_eq!(retry.len(), consts::HYBRID_HANDSHAKE_INITIATION_LEN);
 }
 
 #[test]
