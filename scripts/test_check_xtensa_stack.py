@@ -514,6 +514,38 @@ class ClockRefreshTests(unittest.TestCase):
         disassembly = linked_disassembly(self.frames, self.calls)
         self.assertEqual(checker.clock_refresh_stack_budget(disassembly, ""), 288)
 
+    def test_external_placement_is_a_separate_branch_from_allocation_and_poll(self):
+        placement = f"{checker.CLOCK_PLACE}TestFuture>"
+        self.calls[checker.CLOCK_WATCH].append(placement)
+        self.frames[placement] = 192
+        disassembly = linked_disassembly(self.frames, self.calls)
+        self.assertEqual(checker.clock_refresh_stack_budget(disassembly, ""), 320)
+
+        self.calls[checker.CLOCK_WATCH].remove(placement)
+        unlinked = linked_disassembly(self.frames, self.calls)
+        with self.assertRaisesRegex(ValueError, "clock refresh path"):
+            checker.clock_refresh_stack_budget(unlinked, "")
+
+    def test_psram_slot_requires_a_linked_placement(self):
+        disassembly = linked_disassembly(self.frames, self.calls)
+        for symbol in (
+            "_RNvNtCs69gdFhzxfXk_16tailtec_firmware14psram_capacity5CLOCK",
+            "_ZN16tailtec_firmware14psram_capacity5CLOCK17h0123456789abcdefE",
+            "tailtec_firmware::psram_capacity::CLOCK",
+        ):
+            with self.subTest(symbol=symbol):
+                table = f"3fcaa12c l     O .bss\t0000000c {symbol}\n"
+                with self.assertRaisesRegex(ValueError, "missing linked PSRAM clock refresh placement"):
+                    checker.clock_refresh_stack_budget(disassembly, table)
+
+    def test_similarly_named_symbol_does_not_require_clock_placement(self):
+        disassembly = linked_disassembly(self.frames, self.calls)
+        table = (
+            "3fcaa12c l     O .bss\t0000000c "
+            "_RNvNtCs69gdFhzxfXk_16tailtec_firmware14psram_capacity12CLOCK_BACKUP\n"
+        )
+        self.assertEqual(checker.clock_refresh_stack_budget(disassembly, table), 288)
+
     def test_boxed_fetch_counts_the_indirect_poll(self):
         self.calls[checker.CLOCK_WATCH].remove(checker.CLOCK_FETCH)
         extra = {checker.CLOCK_WATCH: ("42000309: 000000 callx8 a8",)}

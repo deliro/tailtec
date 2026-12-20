@@ -59,6 +59,13 @@ WIFI_STABLE = "tailtec_firmware::wifi::station_until_stable::{closure#0}"
 WIFI_CONTROL = "tailtec_firmware::wifi::check_control::{closure#0}"
 CLOCK_WATCH = f"{WIFI_PREFIX}tailtec_firmware::wifi::watch_clock::{{closure#0}}>"
 CLOCK_ALLOCATE = "tailtec_firmware::clock_sync::allocate_live_probe"
+CLOCK_PLACE = "tailtec_firmware::psram_capacity::place_future::<"
+CLOCK_SLOT = re.compile(
+    r"(?:^|[ \t])(?:tailtec_firmware::psram_capacity::CLOCK"
+    r"|_R\w+16tailtec_firmware14psram_capacity5CLOCK"
+    r"|_ZN16tailtec_firmware14psram_capacity5CLOCK17h[0-9a-f]{16}E)$",
+    re.MULTILINE,
+)
 CLOCK_LIVE = "tailtec_firmware::clock_sync::fetch_live::{closure#0}"
 CLOCK_FETCH = "tailtec_firmware::clock_sync::fetch::{closure#0}"
 CLOCK_VALIDATE = "tailtec_firmware::clock_sync::validate"
@@ -704,7 +711,10 @@ def clock_refresh_stack_budget(
 ) -> Optional[int]:
     symbols = list(SYMBOL.finditer(disassembly))
     names = {symbol[1] for symbol in symbols}
-    if not {CLOCK_WATCH, CLOCK_ALLOCATE, CLOCK_LIVE} & names:
+    placements = sorted(name for name in names if name.startswith(CLOCK_PLACE))
+    if CLOCK_SLOT.search(symbol_table) and not placements:
+        raise ValueError("missing linked PSRAM clock refresh placement")
+    if not {CLOCK_WATCH, CLOCK_ALLOCATE, CLOCK_LIVE} & names and not placements:
         if required:
             raise ValueError("missing linked authenticated clock refresh")
         return None
@@ -725,21 +735,23 @@ def clock_refresh_stack_budget(
     if CLOCK_LIVE in names:
         outer += path(CLOCK_LIVE, parent=outer[-1])
     parent = outer[-1]
-    allocation = path(CLOCK_ALLOCATE, parent=parent) if CLOCK_ALLOCATE in names else []
+    if CLOCK_ALLOCATE in names:
+        placements.append(CLOCK_ALLOCATE)
+    staging_paths = [path(staging, parent=parent) for staging in placements]
     poll = []
     if CLOCK_FETCH in names:
         if any(functions[a].name == CLOCK_FETCH for a in functions[parent].targets & functions.keys()):
             poll = path(CLOCK_FETCH, parent=parent)
         elif any(opcode.startswith("callx") for opcode, _ in functions[parent].instructions):
-            # Pin<Box<fetch's future>> can poll through a register. The boxed
-            # producer's unique poll symbol supplies that indirect frame.
-            if not allocation:
-                raise ValueError("indirect clock fetch has no linked box allocator")
+            # The pinned future can poll through a register. Its unique poll
+            # symbol supplies that indirect frame.
+            if not staging_paths:
+                raise ValueError("indirect clock fetch has no linked placement")
             poll = path(CLOCK_FETCH)
         else:
             raise ValueError("missing linked clock fetch poll")
     validation = path(CLOCK_VALIDATE, parent=(poll or outer)[-1]) if CLOCK_VALIDATE in names else []
-    budget = size(outer) + max(size(allocation), size(poll + validation))
+    budget = size(outer) + max(size(stage) for stage in [poll + validation, *staging_paths])
     if budget > MAX_WATCH_CHAIN:
         raise ValueError(f"clock refresh poll chain is {budget} bytes (limit {MAX_WATCH_CHAIN})")
     return budget
