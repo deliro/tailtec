@@ -1533,9 +1533,8 @@ async fn relay(
                 upload_demand.poll_reclaim(outgoing, upload.forwarded, arbiter, cx)?;
             let download_reclaim =
                 download_demand.poll_reclaim(client, download.forwarded, arbiter, cx)?;
-            // An idle prefix may be followed by a large transfer on the same
-            // CONNECT. On the adaptive path, offer splice after reclaim.
-            let splice_allowed = adaptive && upload_demand.eligible_for_splice(&download_demand);
+            let splice_allowed =
+                adaptive && Demand::can_splice_after_reclaim(&upload_demand, &download_demand);
             if splice_allowed && let Some(splice) = quiescent_splice(candidate, client, outgoing) {
                 return Poll::Ready(Ok(RelayProgress::Splice(splice)));
             }

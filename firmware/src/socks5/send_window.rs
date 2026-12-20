@@ -428,10 +428,12 @@ impl<'a> Demand<'a> {
         matches!(self.state, State::Extended { .. } | State::Draining(_))
     }
 
-    pub const fn eligible_for_splice(&self, reverse: &Self) -> bool {
-        (self.stats.releases != 0 || reverse.stats.releases != 0)
-            && !self.holds_extension()
-            && !reverse.holds_extension()
+    pub const fn can_splice_after_reclaim(upload: &Self, download: &Self) -> bool {
+        // Keep uploads on the socket relay once they have used an extension.
+        upload.stats.releases == 0
+            && download.stats.releases != 0
+            && !upload.holds_extension()
+            && !download.holds_extension()
     }
 
     pub fn connected(&self, destination: &TcpSocket<'_>) {
@@ -697,7 +699,7 @@ mod tests {
     use embassy_net::tcp::SendBufferReturn;
     use embassy_time::Instant;
 
-    use super::{AckDeadline, Arbiter, Connection, Demand, Flow, Mode, Peak, State};
+    use super::{AckDeadline, Arbiter, Connection, Demand, DrainingLease, Flow, Mode, Peak, State};
 
     #[test]
     fn retiring_a_direction_releases_the_oldest_fifo_place() {
@@ -712,6 +714,29 @@ mod tests {
         reverse.retire_for_splice(SendBufferReturn::Returned, 0);
         assert_eq!(demand.stats().releases, 0);
         assert_eq!(reverse.stats().releases, 1);
+    }
+
+    #[test]
+    fn splice_after_reclaim_requires_only_a_download_release_and_no_held_extension() {
+        let connection = Connection { port: 0 };
+        let mut upload = Demand::new(512, Mode::Legacy, connection, Flow::Upload);
+        let mut download = Demand::new(512, Mode::Legacy, connection, Flow::Download);
+        assert!(!Demand::can_splice_after_reclaim(&upload, &download));
+
+        download.stats.releases = 1;
+        assert!(Demand::can_splice_after_reclaim(&upload, &download));
+
+        upload.state = State::Draining(DrainingLease::Sram);
+        assert!(!Demand::can_splice_after_reclaim(&upload, &download));
+        upload.state = State::Base;
+        download.state = State::Draining(DrainingLease::Sram);
+        assert!(!Demand::can_splice_after_reclaim(&upload, &download));
+        download.state = State::Base;
+
+        upload.stats.releases = 1;
+        assert!(!Demand::can_splice_after_reclaim(&upload, &download));
+        download.stats.releases = 0;
+        assert!(!Demand::can_splice_after_reclaim(&upload, &download));
     }
 
     #[test]
