@@ -1,4 +1,8 @@
-use core::{cell::Cell, future::pending};
+use core::{
+    cell::Cell,
+    future::{pending, poll_fn},
+    pin::pin,
+};
 
 use embassy_futures::select::{
     Either, Either3, Either4, Either5, select, select3, select4, select5,
@@ -316,6 +320,9 @@ impl RelayProbe<'_> {
         let (queued, wire) = outgoing.split();
         let mut queue = queued_tx::Writer::new(queued, config.live);
         let fault = RelayFault::new();
+        // Keep the forwarding frame off the stack during TLS reads and writes.
+        let mut forward =
+            pin!(self.forward_tcp(&mut queue, receiver, config, packets, udp, &fault));
         match select(
             drive_relay(
                 reader,
@@ -326,7 +333,7 @@ impl RelayProbe<'_> {
                 config.time,
                 &fault,
             ),
-            self.forward_tcp(&mut queue, receiver, config, packets, udp, &fault),
+            poll_fn(|cx| super::poll_phase(forward.as_mut(), cx)),
         )
         .await
         {

@@ -110,6 +110,21 @@ class StandbyPhaseTests(unittest.TestCase):
         self.frames["tls_leaf"] = 384
         self.calls[checker.QUEUED_TLS_FLUSH] = ["tls_leaf"]
 
+    def attach_cpu0_executor(self):
+        executor = (
+            "main",
+            "<esp_rtos::embassy::Executor>::run::<task>",
+            "<esp_rtos::embassy::Executor>::run_inner::<task>",
+            "<embassy_executor::raw::TaskStorage<tailtec_firmware::__main::Main>>::poll",
+        )
+        self.frames.update(dict.fromkeys(executor, 32))
+        self.peer_callers = (
+            *executor, checker.WIFI_JOIN, checker.WIFI_POLLS["serve"],
+            checker.WIFI_POLLS["watch_map"], checker.WIFI_POLLS["probe_peer"],
+        )
+        self.calls.update({a: [b] for a, b in zip(self.peer_callers, self.peer_callers[1:])})
+        self.calls[self.peer_callers[-1]] = [checker.TUNNEL_POLL]
+
     def disassembly(self, *, extra=None):
         return linked_disassembly(self.frames, self.calls, extra=extra)
 
@@ -150,6 +165,7 @@ class StandbyPhaseTests(unittest.TestCase):
         self.assertEqual(budgets["queued relay"], 832)
 
     def test_main_detects_hybrid_in_demangled_disassembly_and_rejects_missing_backend(self):
+        self.attach_cpu0_executor()
         self.hybrid_routes()
         table = (
             "1000 g *ABS* 00000000 _stack_end_cpu0\n"
@@ -360,7 +376,20 @@ class StandbyPhaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "recursive linked DERP call path"):
             checker.standby_stack_budget(self.disassembly(), 256)
 
+    def test_counts_outlined_peer_body_under_the_cpu0_executor(self):
+        self.attach_cpu0_executor()
+        wrapper = self.peer_callers[-1]
+        self.frames[checker.WIFI_PROBE_BODY] = 1536
+        self.calls[wrapper] = [checker.WIFI_PROBE_BODY]
+        self.calls[checker.WIFI_PROBE_BODY] = [checker.TUNNEL_POLL]
+        self.assertEqual(checker.peer_stack_outer(self.disassembly(), ""), 256 + 1536)
+
+        self.calls[checker.WIFI_PROBE_BODY] = []
+        with self.assertRaisesRegex(ValueError, "CPU0 tunnel poll path"):
+            checker.peer_stack_outer(self.disassembly(), "")
+
     def test_main_applies_additional_margin_to_queued_tls_estimate(self):
+        self.attach_cpu0_executor()
         # The base budget fits. The new TLS write path must still exceed reserve.
         reserve = 13800
         table = f"1000 g *ABS* 00000000 _stack_end_cpu0\n{0x1000 + reserve:x} g *ABS* 00000000 _stack_start_cpu0"
@@ -373,7 +402,7 @@ class StandbyPhaseTests(unittest.TestCase):
             with patch.object(checker.subprocess, "run", side_effect=commands):
                 with redirect_stdout(StringIO()), redirect_stderr(errors):
                     self.assertEqual(checker.main(), 1)
-        self.assertIn("CPU0 stack requires 14112 bytes including margin", errors.getvalue())
+        self.assertIn("CPU0 stack requires 14240 bytes including margin", errors.getvalue())
 
 
 class WifiRecoveryTests(unittest.TestCase):

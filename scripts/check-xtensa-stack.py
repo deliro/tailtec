@@ -33,6 +33,7 @@ WIFI_JOIN = (
 )
 WIFI_XIAO = f"{WIFI_PREFIX}tailtec_firmware::wifi::check::{{closure#0}}>"
 WIFI_ROOT_POLLS = (WIFI_JOIN, WIFI_XIAO)
+WIFI_PROBE_BODY = "tailtec_firmware::wifi::probe_peer::{closure#0}"
 WIFI_BOOT = f"{WIFI_PREFIX}tailtec_firmware::wifi::boot_storage::load::{{closure#0}}>"
 WIFI_STORAGE = "<tailtec_firmware::storage::Storage>::load"
 IDENTITY_SCAN = "tailtec_firmware::identity::scan"
@@ -281,16 +282,15 @@ def derp_phase_sizes(
 
 
 def derp_stack_budget(
-    watch: dict[str, int], frames: dict[str, int], phases: dict[str, int],
+    peer_outer: int, service_poll: int, frames: dict[str, int], phases: dict[str, int],
 ) -> tuple[int, int, int]:
-    watch_chain = watch_chain_size(watch)
-    outer = watch_chain + frames[TUNNEL_POLL] + frames[DERP_ROUTE]
+    outer = peer_outer + frames[TUNNEL_POLL] + frames[DERP_ROUTE]
     probe = outer + frames[DERP_POLL]
     authenticate = phases["authenticate_connection"] + phases["open_tls"]
     if DERP_SERVICE_POLL in frames:
-        application = watch_chain + watch[SERVICE_POLL] + frames[PUBLISH_POLL] + frames[PUBLISH]
+        application = peer_outer + service_poll + frames[PUBLISH_POLL] + frames[PUBLISH]
         # The UART probe executes publication within its transport poll.
-        diagnostic = watch_chain + frames[DERP_DIAGNOSTIC_POLL] + max(
+        diagnostic = peer_outer + frames[DERP_DIAGNOSTIC_POLL] + max(
             authenticate, frames[DERP_DIAGNOSTIC_PUBLISH] + frames[PUBLISH]
         )
         tls = max(probe + authenticate, application, diagnostic) + DERP_TLS_ALLOWANCE
@@ -505,7 +505,7 @@ def standby_stack_budget(
 MAP_HTTP = "tailtec_firmware::control::noise::connect_and_upgrade::{closure#0}"
 MAP_TLS = "tailtec_firmware::control::open_tls::{closure#0}"
 TLS_VERIFY = "embedded_tls::connection::process_server_verify::<"
-MAP_HTTPS_OUTER = (
+CPU0_WATCH_OUTER = (
     r"^main$",
     r"^<esp_rtos::embassy::Executor>::run::<",
     r"^<esp_rtos::embassy::Executor>::run_inner::<",
@@ -513,6 +513,9 @@ MAP_HTTPS_OUTER = (
     "^(?:" + "|".join(map(re.escape, WIFI_ROOT_POLLS)) + ")$",
     "^" + re.escape(WIFI_POLLS["serve"]) + "$",
     "^" + re.escape(WIFI_POLLS["watch_map"]) + "$",
+)
+MAP_HTTPS_OUTER = (
+    *CPU0_WATCH_OUTER,
     "^" + re.escape(WIFI_POLLS["poll_map"]) + "$",
     "^" + re.escape("tailtec_firmware::wifi::poll_map::{closure#0}") + "$",
     "^" + re.escape(MAP_HTTP) + "$",
@@ -602,6 +605,20 @@ def linked_named_path(
         parent = matches[0]
         path.append(parent)
     return path
+
+
+def peer_stack_outer(disassembly: str, symbol_table: str) -> int:
+    functions = linked_functions(disassembly, list(SYMBOL.finditer(disassembly)), symbol_table)
+    route = "CPU0 tunnel poll"
+    probe = "^" + re.escape(WIFI_POLLS["probe_peer"]) + "$"
+    outer = linked_named_path(functions, (*CPU0_WATCH_OUTER, probe), route=route)
+    parent = outer[-1]
+    if any(functions[a].name == WIFI_PROBE_BODY for a in functions[parent].targets & functions.keys()):
+        # LTO may outline the async body behind its small poll wrapper.
+        outer += linked_named_path(functions, ("^" + re.escape(WIFI_PROBE_BODY) + "$",), parent,
+                                   route=route)
+    linked_named_path(functions, ("^" + re.escape(TUNNEL_POLL) + "$",), outer[-1], route=route)
+    return sum(check_frame(functions[a].name, functions[a].instructions, MAX_FRAME) for a in outer)
 
 
 def wifi_recovery_stack_budget(
@@ -836,14 +853,15 @@ def main() -> int:
         frames = check(result.stdout, table.stdout)
         derp_frames, derp_phases = derp_stack_frames(result.stdout)
         reserve = cpu0_stack_reserve(table.stdout)
-        tls, init, rebind = derp_stack_budget(frames, derp_frames, derp_phases)
-        outer = watch_chain_size(frames) + sum(
+        peer_outer = peer_stack_outer(result.stdout, table.stdout)
+        tls, init, rebind = derp_stack_budget(peer_outer, frames[SERVICE_POLL], derp_frames, derp_phases)
+        outer = peer_outer + sum(
             derp_frames[name] for name in (TUNNEL_POLL, DERP_ROUTE, DERP_POLL)
         )
         # Only the disassembly is demangled. The symbol table supplies
         # function sizes and linker addresses.
         hybrid = args.require_hybrid_wireguard or WG_HYBRID_BACKEND in result.stdout
-        direct_outer = watch_chain_size(frames) + derp_frames[TUNNEL_POLL] if hybrid else None
+        direct_outer = peer_outer + derp_frames[TUNNEL_POLL] if hybrid else None
         standby = standby_stack_budget(
             result.stdout, outer, required=args.require_standby, symbol_table=table.stdout,
             direct_outer=direct_outer,
@@ -869,7 +887,7 @@ def main() -> int:
     if clock_refresh is not None:
         print(f"Linked clock refresh poll chain is {clock_refresh} bytes (limit {MAX_WATCH_CHAIN}).")
     print(
-        f"CPU0 reserve {reserve} bytes. DERP poll {derp_frames[DERP_POLL]} bytes. "
+        f"CPU0 reserve {reserve} bytes. Tunnel poll callers {peer_outer} bytes. DERP poll {derp_frames[DERP_POLL]} bytes. "
         f"Estimated DERP TLS {tls}, WireGuard init {init}, and rebind {rebind} bytes."
     )
     if standby:
