@@ -3087,6 +3087,7 @@ dependencies = [
 name = "wireguard-sans-io"
 version = "1.0.0"
 dependencies = [
+ "cc",
  "ml-kem",
  "zeroize",
 ]

@@ -1,11 +1,9 @@
 //! A sans-I/O implementation of the WireGuard® protocol.
 //!
-//! This crate implements the complete WireGuard protocol logic — the
-//! Noise IKpsk2 handshake, Tailscale's hybrid Noise IKhfs+psk2 handshake,
-//! cookie-based DoS mitigation, transport data
+//! This crate implements the Noise IKpsk2 handshake, Tailscale’s hybrid
+//! Noise IKhfs+psk2 handshake, cookie-based DoS mitigation, transport data
 //! encryption with replay protection, and the whitepaper §6 timer state
-//! machine — without performing any I/O, taking any locks, reading any
-//! clocks, or allocating any memory.
+//! machine. Callers provide I/O and clocks.
 //!
 //! # Design rules
 //!
@@ -14,12 +12,11 @@
 //!   ([`EntropySource`]); the library hands back datagrams to send and
 //!   plaintext that was received. This makes every protocol state — including
 //!   every timer expiry — reachable and assertable from deterministic tests.
-//! * **`#![no_std]`, no allocator**: all state lives in [`Tunnel`] (a plain
-//!   value) and in caller-provided buffers. The crate does not link `alloc`,
-//!   so it *cannot* allocate.
-//! * Unsafe code is forbidden at the crate root. The optional ESP32-S3
-//!   IRAM build permits the linker attributes on two scalar routines. The
-//!   routines continue to use safe Rust.
+//! * **`#![no_std]`**: persistent protocol state lives in [`Tunnel`] and in
+//!   caller-provided buffers. Each hybrid KEM operation allocates temporary
+//!   storage fallibly and wipes it before release.
+//! * Unsafe code is confined to the ML-KEM FFI boundary and optional
+//!   ESP32-S3 hot paths.
 //! * **Fallible inputs**: `clippy` forbids unchecked indexing and
 //!   arithmetic, panicking operations and `unwrap` in the protocol code.
 //! * **Defensive**: incoming data is authenticated before it is parsed any
@@ -40,20 +37,9 @@
     all(target_arch = "xtensa", feature = "esp32s3-fast-rounds"),
     feature(asm_experimental_arch)
 )]
-#![cfg_attr(
-    not(any(
-        all(target_arch = "xtensa", feature = "esp32s3-hot-iram"),
-        feature = "esp32s3-word-xor"
-    )),
-    forbid(unsafe_code)
-)]
-#![cfg_attr(
-    any(
-        all(target_arch = "xtensa", feature = "esp32s3-hot-iram"),
-        feature = "esp32s3-word-xor"
-    ),
-    deny(unsafe_code)
-)]
+#![deny(unsafe_code)]
+
+extern crate alloc;
 
 #[cfg(test)]
 extern crate std;

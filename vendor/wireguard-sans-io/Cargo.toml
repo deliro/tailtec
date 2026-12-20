@@ -14,13 +14,13 @@ edition = "2024"
 rust-version = "1.89"
 name = "wireguard-sans-io"
 version = "1.0.0"
-build = false
+build = "build.rs"
 autolib = false
 autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "A sans-I/O, no_std, zero-allocation WireGuard implementation with optional hybrid handshakes"
+description = "A sans-I/O, no_std WireGuard implementation with optional hybrid handshakes"
 readme = "README.md"
 keywords = [
     "wireguard",
@@ -33,7 +33,6 @@ categories = [
     "network-programming",
     "cryptography",
     "no-std",
-    "no-std::no-alloc",
 ]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/mjsabby/wireguard-sans-io"
@@ -132,8 +131,13 @@ name = "timers_lifecycle"
 path = "tests/timers_lifecycle.rs"
 
 [dependencies]
-ml-kem = { version = "0.3.8", default-features = false, features = ["zeroize"] }
 zeroize = { version = "1.8", default-features = false }
+
+[target.'cfg(miri)'.dependencies]
+ml-kem = { version = "0.3.8", default-features = false, features = ["zeroize"] }
+
+[build-dependencies]
+cc = "1"
 
 [dev-dependencies]
 

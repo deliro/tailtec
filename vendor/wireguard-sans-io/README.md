@@ -1,19 +1,22 @@
 # wireguard-sans-io
 
-A **sans-I/O**, **`#![no_std]`**, **zero-allocation** implementation of the
-WireGuard® protocol in Rust 2024.
+A **sans-I/O**, **`#![no_std]`** implementation of the WireGuard® protocol
+in Rust 2024.
 
 The library implements the complete protocol — the Noise IKpsk2 handshake,
 cookie-based DoS mitigation, transport encryption with replay protection,
 and the whitepaper §6 timer state machine — without ever touching a socket,
-reading a clock, spawning a thread, or allocating a byte. Callers feed in
+reading a clock or spawning a thread. Callers feed in
 datagrams, buffers, the current time and entropy; the library hands back
 datagrams to send and plaintext that was received.
 
 Select `HandshakeProtocol::TailscaleHybrid` through
 `Tunnel::with_handshake_protocol` for a peer configured for the Tailscale
-hybrid handshake. The mode uses RustCrypto ML-KEM-768 and requires space
-for 1348-byte initiations and 1196-byte responses.
+hybrid handshake. The mode uses [mlkem-native](native/README.md) ML-KEM-768
+and requires space for 1348-byte initiations and 1196-byte responses. Each
+hybrid key exchange operation uses a temporary 14 KiB workspace from the
+global allocator. An allocation failure returns `Error::KemWorkspaceUnavailable`
+and the handshake can be retried.
 
 ```rust
 use wireguard_sans_io::{Config, Encapsulated, Now, Received, StaticSecret, Tunnel};
@@ -48,15 +51,15 @@ exercised as a doctest).
 | Rule | Enforcement |
 |---|---|
 | No I/O, no clocks, no global state | API shape: time (`Now`) and entropy (`EntropySource`) are arguments; outputs go to caller buffers |
-| `#![no_std]`, no `alloc` | The crate cannot allocate — verified by building for a core-only target (`x86_64-unknown-uefi`) |
-| Safe protocol code | The crate forbids unsafe code by default. Some ESP32-S3 transport backends opt in to target-specific linker attributes and assembly |
+| `#![no_std]` | Persistent protocol state and packet buffers are caller-owned. Hybrid key exchange uses a bounded temporary allocation |
+| Safe Rust protocol code | Unsafe code is confined to the ML-KEM FFI and optional ESP32-S3 hot paths |
 | Fallible inputs | Clippy denies unchecked indexing, unchecked arithmetic, and panicking operations in the protocol code |
 | Defensive | mac1 verified before any expensive work; verify-then-decrypt AEAD (forgeries never touch output buffers); replay window advanced only post-authentication; constant-time comparisons; secrets wiped on drop; monotonicity clamp on hostile clocks; internal invariant failures surface as `Error::Internal`, never as panics |
 
 ## Embedding guide: what the library deliberately leaves to you
 
 This crate is the **protocol state machine only**. Everything that needs
-a socket, a clock, an allocator, or a per-IP table lives in your code.
+a socket, a clock, or a per-IP table lives in your code.
 This section spells out each obligation, with the equivalent from
 Cloudflare's BoringTun (which bundles these in) as a worked example.
 

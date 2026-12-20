@@ -77,9 +77,13 @@ pub enum Error {
     /// environment error; the operation was aborted, no message was
     /// produced.
     EntropyFailure,
-    /// An X25519 public key produced an all-zero shared secret, or an
-    /// ML-KEM public key failed decoding. Attacker-triggerable on the
-    /// receive path and a configuration error on the send path.
+    /// A temporary allocation for the hybrid key exchange failed. The
+    /// operation can be retried after memory becomes available.
+    KemWorkspaceUnavailable,
+    /// A Diffie-Hellman operation encountered a low-order public key or
+    /// the hybrid handshake rejected an invalid ML-KEM encapsulation key.
+    /// Attacker-triggerable on the receive path; a configuration error on
+    /// the send path.
     InvalidPublicKey,
     /// An internal invariant did not hold. This is a defensive replacement
     /// for `panic!`: it should never be observed, and observing it
@@ -104,7 +108,8 @@ impl fmt::Display for Error {
             Self::InvalidCookie => "cookie reply failed authentication",
             Self::HandshakeRateLimited => "initiation rate limited to one per REKEY_TIMEOUT",
             Self::EntropyFailure => "entropy source failed",
-            Self::InvalidPublicKey => "invalid handshake public key",
+            Self::KemWorkspaceUnavailable => "could not allocate hybrid key exchange workspace",
+            Self::InvalidPublicKey => "invalid public key",
             Self::Internal => "internal invariant violated (bug in wireguard-sans-io)",
         };
         f.write_str(msg)
@@ -136,6 +141,7 @@ mod tests {
             Error::InvalidCookie,
             Error::HandshakeRateLimited,
             Error::EntropyFailure,
+            Error::KemWorkspaceUnavailable,
             Error::InvalidPublicKey,
             Error::Internal,
         ];

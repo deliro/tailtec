@@ -700,6 +700,9 @@ impl<C: ChaChaImpl> Tunnel<C> {
                 let keys =
                     match noise::consume_response(inflight, &self.local_static, &self.psk, &m) {
                         Ok(keys) => keys,
+                        Err(Error::KemWorkspaceUnavailable) => {
+                            return Err(Error::KemWorkspaceUnavailable);
+                        }
                         Err(e) => {
                             self.stats.auth_failures = self.stats.auth_failures.saturating_add(1);
                             return Err(e);
@@ -1615,6 +1618,61 @@ mod tests {
             0,
             "BufferTooSmall is a caller error, not an auth failure"
         );
+    }
+
+    #[test]
+    fn hybrid_workspace_exhaustion_allows_retry_at_each_stage() {
+        use crate::kem::fail_next_allocation;
+
+        let mut rng = DeterministicRng::new(0x7eb7);
+        let a_key = StaticSecret::generate(&mut rng).unwrap();
+        let b_key = StaticSecret::generate(&mut rng).unwrap();
+        let a_pub = a_key.public_key();
+        let b_pub = b_key.public_key();
+        let protocol = HandshakeProtocol::TailscaleHybrid;
+        let mut a = Tunnel::with_handshake_protocol(Config::new(a_key, b_pub), protocol).unwrap();
+        let mut b = Tunnel::with_handshake_protocol(Config::new(b_key, a_pub), protocol).unwrap();
+        let now = Now::new(0, 1_700_000_000, 0);
+        let (mut wa, mut wb) = ([0u8; 2048], [0u8; 2048]);
+
+        fail_next_allocation();
+        assert_eq!(
+            a.initiate_handshake(now, &mut wa, &mut rng),
+            Err(Error::KemWorkspaceUnavailable)
+        );
+        assert_eq!(a.stats().handshakes_initiated, 0);
+        assert!(a.inflight.is_none());
+        let init = a.initiate_handshake(now, &mut wa, &mut rng).unwrap();
+
+        fail_next_allocation();
+        assert_eq!(
+            b.decapsulate(now, &[], false, init, &mut wb, &mut rng)
+                .err(),
+            Some(Error::KemWorkspaceUnavailable)
+        );
+        assert_eq!(b.stats().handshakes_responded, 0);
+        assert!(b.greatest_timestamp.is_none());
+        assert!(b.next.is_none());
+        let Received::Reply(resp) = b
+            .decapsulate(now, &[], false, init, &mut wb, &mut rng)
+            .unwrap()
+        else {
+            panic!("expected a hybrid response");
+        };
+
+        fail_next_allocation();
+        assert_eq!(
+            a.decapsulate(now, &[], false, resp, &mut wa, &mut rng)
+                .err(),
+            Some(Error::KemWorkspaceUnavailable)
+        );
+        assert_eq!(a.stats().handshakes_completed, 0);
+        assert_eq!(a.stats().auth_failures, 0);
+        assert!(a.inflight.is_some());
+        assert!(matches!(
+            a.decapsulate(now, &[], false, resp, &mut wa, &mut rng),
+            Ok(Received::HandshakeComplete)
+        ));
     }
 
     #[test]
