@@ -1305,8 +1305,9 @@ async fn dial(
         .ok_or(Reply::GeneralFailure)?;
     let mut failure = Reply::ConnectionNotAllowed;
     addresses.retain(|ip| config.allowed_destination(*ip));
-    let mut addresses = addresses.into_iter();
-    while let Some(ip) = addresses.next() {
+    let mut remaining = addresses.as_slice();
+    while let Some((&ip, untried)) = remaining.split_first() {
+        remaining = untried;
         let now = Instant::now();
         if now >= limit {
             break;
@@ -1315,15 +1316,23 @@ async fn dial(
         if !config.allowed_destination(ip) {
             continue;
         }
-        // Reserve time for every untried address when earlier attempts time out.
-        let attempts_left =
-            u32::try_from(addresses.len().saturating_add(1)).map_err(|_| Reply::GeneralFailure)?;
-        let budget = limit
-            .saturating_duration_since(now)
-            .checked_div(attempts_left)
-            .ok_or(Reply::GeneralFailure)?
-            .min(CONNECT_ATTEMPT);
-        let attempt = now.saturating_add(budget);
+        let alternatives = untried
+            .iter()
+            .filter(|&&candidate| config.allowed_destination(candidate))
+            .count();
+        let attempt = if alternatives == 0 {
+            limit
+        } else {
+            // Reserve time for every eligible address still to try.
+            let attempts_left =
+                u32::try_from(alternatives.saturating_add(1)).map_err(|_| Reply::GeneralFailure)?;
+            let budget = limit
+                .saturating_duration_since(now)
+                .checked_div(attempts_left)
+                .ok_or(Reply::GeneralFailure)?
+                .min(CONNECT_ATTEMPT);
+            now.saturating_add(budget)
+        };
         let endpoint = (IpAddress::Ipv4(ip), port);
         match with_deadline(attempt, outgoing.connect(endpoint)).await {
             Ok(Ok(())) => {

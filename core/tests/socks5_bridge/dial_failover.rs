@@ -152,7 +152,7 @@ pub fn verify() {
     verify_case(
         &[SILENT, loopback, multicast, local],
         Reply::HostUnreachable,
-        Duration::from_secs(4)..Duration::from_secs(5),
+        Duration::from_secs(12)..Duration::from_secs(13),
     );
     verify_case(
         &DENIED,

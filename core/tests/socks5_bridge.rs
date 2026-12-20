@@ -523,11 +523,15 @@ async fn verify_rejections(config: socks5::Config<'_>, sender: Stack<'_>) {
         let mut reply = [0; 12];
         reply[..2].copy_from_slice(&[5, 0]);
         reply[2..].copy_from_slice(&expected.encode(None));
+        let started = Instant::now();
         let (outcome, ()) = join(
             serve_borrowed(config),
             rejected_client(sender, request, &reply),
         )
         .await;
+        if expected == Reply::ConnectionRefused {
+            assert!(started.elapsed() < Duration::from_secs(1));
+        }
         assert!(matches!(
             outcome.unwrap(),
             Outcome::Rejected(Rejection::Reply(actual)) if actual == expected
@@ -548,9 +552,16 @@ async fn verify_pending_connect(config: socks5::Config<'_>, sender: Stack<'_>) {
         socket.connect((OVERLAY, PROXY_PORT)).await.unwrap();
         write_all(&mut socket, &request).await;
         socket.close();
+        let started = Instant::now();
         let mut received = [0; 12];
         read_exact(&mut socket, &mut received).await;
         assert_eq!(received, reply);
+        let elapsed = started.elapsed();
+        assert!(
+            (Duration::from_secs(12)..Duration::from_secs(13)).contains(&elapsed),
+            "literal SOCKS CONNECT replied after {} ms",
+            elapsed.as_millis()
+        );
         assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
     })
     .await;
@@ -2036,6 +2047,7 @@ enum BridgeFixture {
 impl BridgeFixture {
     const fn deadline(self) -> Duration {
         match self {
+            Self::Relay(AutonomousLayout::DirectPrimaryExpanded) => Duration::from_secs(310),
             Self::Relay(_) => Duration::from_secs(300),
             Self::EarlyData | Self::Preparation => Duration::from_secs(30),
         }
