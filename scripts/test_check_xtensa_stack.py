@@ -113,6 +113,100 @@ class StandbyPhaseTests(unittest.TestCase):
     def disassembly(self, *, extra=None):
         return linked_disassembly(self.frames, self.calls, extra=extra)
 
+    def hybrid_routes(self):
+        relay = self.roots["queued relay"]
+        standby = self.roots["direct continuation"]
+        for root in (relay, standby):
+            self.calls[root].remove("::handle_udp")
+            self.calls[root].append(checker.UDP_RECEIVE)
+        direct_ingress = "::DirectProbe>::open_datagram"
+        relay_ingress = "::RelayProbe>::open_datagram"
+        send = (checker.WG_POLL, checker.WG_ENCAPSULATE)
+        self.calls[checker.DIRECT_ROUTE] = [*send, direct_ingress]
+        self.calls[relay].extend((*send, relay_ingress))
+        self.calls[standby].extend(send)
+        self.calls[direct_ingress] = [checker.WG_DECAPSULATE]
+        self.calls[relay_ingress] = [checker.WG_DECAPSULATE]
+        self.calls[checker.UDP_RECEIVE] = list(checker.UDP_RECEIVE_CALLS)
+        self.calls[checker.WG_POLL] = [checker.WG_KEM_KEYGEN[0]]
+        self.calls[checker.WG_ENCAPSULATE] = [checker.WG_KEM_KEYGEN[0]]
+        self.calls[checker.WG_DECAPSULATE] = [
+            checker.WG_KEM_ENCAPSULATE[0], checker.WG_KEM_DECAPSULATE[0]
+        ]
+        for wrapper, backend in (
+            checker.WG_KEM_KEYGEN, checker.WG_KEM_ENCAPSULATE, checker.WG_KEM_DECAPSULATE
+        ):
+            self.calls[wrapper] = [backend]
+            self.frames[backend] = 128
+        for caller, callees in self.calls.items():
+            for name in (caller, *callees):
+                self.frames.setdefault(name, 32)
+
+    def test_hybrid_gate_checks_normal_direct_and_both_relay_paths(self):
+        self.hybrid_routes()
+        budgets = checker.standby_stack_budget(self.disassembly(), 256, direct_outer=128)
+        self.assertEqual(budgets["direct hybrid"], 384)
+        self.assertEqual(budgets["direct continuation"], 544)
+        self.assertEqual(budgets["queued relay"], 832)
+
+    def test_main_detects_hybrid_in_demangled_disassembly_and_rejects_missing_backend(self):
+        self.hybrid_routes()
+        table = (
+            "1000 g *ABS* 00000000 _stack_end_cpu0\n"
+            "9000 g *ABS* 00000000 _stack_start_cpu0\n"
+            "4200ffff l F .text 00000020 _RNvNtNtCs17wireguard_sans_io3kem7backend11encapsulate"
+        )
+        wrapper, backend = checker.WG_KEM_DECAPSULATE
+        for expected_status in (0, 1):
+            with self.subTest(expected_status=expected_status):
+                if expected_status:
+                    self.calls[wrapper] = []
+                    del self.frames[backend]
+                commands = [
+                    subprocess.CompletedProcess([], 0, stdout=self.disassembly()),
+                    subprocess.CompletedProcess([], 0, stdout=table),
+                ]
+                output, errors = StringIO(), StringIO()
+                with (
+                    patch.object(checker.sys, "argv", ["checker", "dummy.elf"]),
+                    patch.object(checker.subprocess, "run", side_effect=commands),
+                    redirect_stdout(output),
+                    redirect_stderr(errors),
+                ):
+                    self.assertEqual(checker.main(), expected_status)
+                if expected_status:
+                    self.assertIn("missing " + backend, errors.getvalue())
+                else:
+                    self.assertIn("direct hybrid", output.getvalue())
+
+    def test_hybrid_gate_requires_each_role_to_reach_its_c_backend(self):
+        self.hybrid_routes()
+        for wrapper, backend in (
+            checker.WG_KEM_KEYGEN, checker.WG_KEM_ENCAPSULATE, checker.WG_KEM_DECAPSULATE
+        ):
+            with self.subTest(backend=backend):
+                self.calls[wrapper] = []
+                # A linked backend symbol in a sibling branch does not cover this operation.
+                self.calls[checker.DIRECT_ROUTE].append(backend)
+                with self.assertRaisesRegex(ValueError, "missing " + backend):
+                    checker.standby_stack_budget(self.disassembly(), 256, direct_outer=128)
+                self.calls[checker.DIRECT_ROUTE].remove(backend)
+                self.calls[wrapper] = [backend]
+
+    def test_hybrid_gate_rejects_rekey_outside_the_timer_call_chain(self):
+        self.hybrid_routes()
+        keygen, _ = checker.WG_KEM_KEYGEN
+        self.calls[checker.WG_POLL] = []
+        self.calls[checker.WG_DECAPSULATE].append(keygen)
+        with self.assertRaisesRegex(ValueError, "missing .*encapsulation_key"):
+            checker.standby_stack_budget(self.disassembly(), 256, direct_outer=128)
+
+    def test_hybrid_gate_rejects_absent_relay_ingress_even_with_udp_standby(self):
+        self.hybrid_routes()
+        self.calls[self.roots["queued relay"]].remove("::RelayProbe>::open_datagram")
+        with self.assertRaisesRegex(ValueError, "missing .*RelayProbe>::open_datagram"):
+            checker.standby_stack_budget(self.disassembly(), 256, direct_outer=128)
+
     def test_wifi_frame_excludes_bytes_past_elf_function_end(self):
         wifi = checker.WIFI_SAVE
         self.frames = {wifi: 32, **self.frames}

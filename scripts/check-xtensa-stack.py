@@ -66,6 +66,10 @@ TUNNEL_POLL = (
     "tailtec_firmware::tunnel_bench::poll_one"
     "::<tailtec_firmware::control::tunnel::serve::{closure#0}>"
 )
+DIRECT_ROUTE = (
+    "tailtec_firmware::control::tunnel::poll_route"
+    "::<tailtec_firmware::control::direct::serve::{closure#0}>"
+)
 DERP_ROUTE = (
     "tailtec_firmware::control::tunnel::poll_route"
     "::<tailtec_firmware::control::derp::serve::{closure#0}>"
@@ -137,6 +141,22 @@ UDP_RECEIVE_CALLS = (
     "::Channel>::open",
     "::Channel>::pong",
     "::UdpSocket>::poll_send_to",
+)
+WG_POLL = "::Peer>::poll"
+WG_ENCAPSULATE = "::Peer>::encapsulate"
+WG_DECAPSULATE = "::Peer>::decapsulate"
+WG_HYBRID_BACKEND = "wireguard_sans_io::kem::"
+WG_KEM_KEYGEN = (
+    "::EphemeralKem>::encapsulation_key",
+    "tailtec_mlkem768_keypair_derand",
+)
+WG_KEM_ENCAPSULATE = (
+    WG_HYBRID_BACKEND + "backend::encapsulate",
+    "tailtec_mlkem768_enc_derand",
+)
+WG_KEM_DECAPSULATE = (
+    "::EphemeralKem>::decapsulate",
+    "tailtec_mlkem768_dec",
 )
 STANDBY_PHASES = {
     "UDP standby": ("::standby::Standby>::open::", ("::stun::discover",)),
@@ -385,12 +405,56 @@ def linked_phase_budget(
     return peak
 
 
+def require_linked_call_chain(
+    root: int, functions: dict[int, LinkedFunction], stages: tuple[str, ...],
+) -> None:
+    candidates = {root}
+    for index, marker in enumerate(stages):
+        terminal = index == len(stages) - 1
+        pending = [
+            child for parent in candidates for child in functions[parent].targets
+            if child in functions
+        ]
+        seen = set()
+        candidates = set()
+        while pending:
+            address = pending.pop()
+            if address in seen:
+                continue
+            seen.add(address)
+            function = functions[address]
+            if any(skip in function.name for skip in NON_ROUTE_CALLS):
+                continue
+            name = WG_PEER_BACKEND.sub("tailtec_core::wireguard::Peer", function.name)
+            matched = name == marker if terminal else marker in name
+            if matched:
+                candidates.add(address)
+            pending.extend(function.targets & functions.keys())
+        if not candidates:
+            raise ValueError(
+                f"{functions[root].name} missing linked hybrid path: "
+                f"{' -> '.join(stages)} (missing {marker})"
+            )
+
+
+def require_hybrid_handshakes(
+    root: int, functions: dict[int, LinkedFunction], ingress: str,
+) -> None:
+    # Timer-generated rekeys must reach key generation. For both roles, the
+    # actual ingress path must reach the C backend and its linked call graph.
+    for start in (WG_ENCAPSULATE, WG_POLL):
+        require_linked_call_chain(root, functions, (start, *WG_KEM_KEYGEN))
+    for operation in (WG_KEM_ENCAPSULATE, WG_KEM_DECAPSULATE):
+        require_linked_call_chain(root, functions, (ingress, WG_DECAPSULATE, *operation))
+
+
 def standby_stack_budget(
     disassembly: str, outer: int, *, required: bool = False, symbol_table: str = "",
+    direct_outer: Optional[int] = None,
 ) -> dict[str, int]:
     symbols = list(SYMBOL.finditer(disassembly))
     has_standby = any(marker in symbol[1] for symbol in symbols for marker in STANDBY_SYMBOLS)
-    if not required and not has_standby:
+    if not required and direct_outer is None and not has_standby:
         return {}
 
     functions = linked_functions(disassembly, symbols, symbol_table)
@@ -409,6 +473,14 @@ def standby_stack_budget(
         linked_phase_budget(address, functions, UDP_RECEIVE_CALLS)
 
     budgets = {}
+    if direct_outer is not None:
+        direct = [address for address, function in functions.items() if function.name == DIRECT_ROUTE]
+        if len(direct) != 1:
+            raise ValueError("expected one linked direct route for hybrid WireGuard")
+        require_hybrid_handshakes(direct[0], functions, "::DirectProbe>::open_datagram")
+        peak, _ = linked_phase_budget(direct[0], functions, ())
+        budgets["direct hybrid"] = direct_outer + peak
+
     for phase, (marker, callees) in STANDBY_PHASES.items():
         if udp_receive:
             callees = tuple(UDP_RECEIVE if callee == "::handle_udp" else callee for callee in callees)
@@ -416,6 +488,11 @@ def standby_stack_budget(
                  if functions[address].name.startswith(DERP_PHASE) and marker in functions[address].name]
         if not roots:
             raise ValueError(f"missing linked DERP phase: {phase}")
+        if direct_outer is not None and phase != "UDP standby":
+            for root in roots:
+                require_hybrid_handshakes(root, functions, UDP_RECEIVE)
+                if phase == "queued relay":
+                    require_hybrid_handshakes(root, functions, "::RelayProbe>::open_datagram")
         peaks = [linked_phase_budget(root, functions, callees) for root in roots]
         budgets[phase] = outer + max(peak for peak, _ in peaks)
         if phase == "queued relay":
@@ -735,6 +812,10 @@ def main() -> int:
         "--require-standby", action="store_true", help="require UDP standby and relay continuation phases"
     )
     parser.add_argument(
+        "--require-hybrid-wireguard", action="store_true",
+        help="require hybrid WireGuard in direct UDP, standby and DERP over the linked C backend",
+    )
+    parser.add_argument(
         "--require-control-map", action="store_true",
         help="check linked control map HTTPS stack paths through initial RSA certificate verification",
     )
@@ -759,8 +840,13 @@ def main() -> int:
         outer = watch_chain_size(frames) + sum(
             derp_frames[name] for name in (TUNNEL_POLL, DERP_ROUTE, DERP_POLL)
         )
+        # Only the disassembly is demangled. The symbol table supplies
+        # function sizes and linker addresses.
+        hybrid = args.require_hybrid_wireguard or WG_HYBRID_BACKEND in result.stdout
+        direct_outer = watch_chain_size(frames) + derp_frames[TUNNEL_POLL] if hybrid else None
         standby = standby_stack_budget(
-            result.stdout, outer, required=args.require_standby, symbol_table=table.stdout
+            result.stdout, outer, required=args.require_standby, symbol_table=table.stdout,
+            direct_outer=direct_outer,
         )
         recovery = wifi_recovery_stack_budget(
             result.stdout, table.stdout, required=args.require_station_recovery
