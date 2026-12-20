@@ -439,12 +439,30 @@ async fn scenario(mode: tunnel::Mode) {
 async fn verify_standby_geometry(config: tunnel::Config<'_>, peer: &Peer) {
     use crate::direct::standby::{BURST_BUFFER_BYTES, BURST_TX_SLOTS, Standby, StandbyMetadata};
 
+    const FALLBACK_TX_BYTES: usize = 2 * MAX_DATAGRAM_BYTES;
+    const MIN_FALLBACK_BYTES: usize = 2 * FALLBACK_TX_BYTES;
+    const ROUTE_WINDOW_BYTES: usize = 6400;
+    const BURST_TX_BYTES: usize = BURST_TX_SLOTS * MAX_DATAGRAM_BYTES;
     let mut route_buffer = vec![0; BURST_BUFFER_BYTES];
     let cases = [
-        (5247, None),
-        (5248, Some((8, 2624, 2, 2624))),
-        (6400, Some((8, 3776, 2, 2624))),
-        (BURST_BUFFER_BYTES, Some((8, 10496, 6, 7872))),
+        (MIN_FALLBACK_BYTES - 1, None),
+        (
+            MIN_FALLBACK_BYTES,
+            Some((8, FALLBACK_TX_BYTES, 2, FALLBACK_TX_BYTES)),
+        ),
+        (
+            ROUTE_WINDOW_BYTES,
+            Some((
+                8,
+                ROUTE_WINDOW_BYTES - FALLBACK_TX_BYTES,
+                2,
+                FALLBACK_TX_BYTES,
+            )),
+        ),
+        (
+            BURST_BUFFER_BYTES,
+            Some((8, 8 * MAX_DATAGRAM_BYTES, BURST_TX_SLOTS, BURST_TX_BYTES)),
+        ),
     ];
     for (size, expected) in cases {
         let mut metadata = StandbyMetadata::<BURST_TX_SLOTS>::new();

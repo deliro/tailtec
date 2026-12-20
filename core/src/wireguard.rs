@@ -30,7 +30,10 @@ use wireguard_sans_io::{Config, PublicKey, Received, StaticSecret, Tunnel};
 use crate::netmap::MapSnapshot;
 
 const MTU: u16 = 1280;
-pub const MAX_DATAGRAM_BYTES: usize = (MTU as usize).saturating_add(32);
+/// Largest encrypted transport datagram for this tunnel MTU.
+pub const MAX_TRANSPORT_DATAGRAM_BYTES: usize = (MTU as usize).saturating_add(32);
+/// Capacity for a transport datagram or a Tailscale hybrid handshake.
+pub const MAX_DATAGRAM_BYTES: usize = 1348;
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum Error {
@@ -315,7 +318,7 @@ impl<B: ChaChaImpl> PeerWithBackend<B> {
         if !self.is_current(map, now) {
             return Err(Error::PeerUnavailable);
         }
-        if datagram.len() > MAX_DATAGRAM_BYTES {
+        if datagram.len() > MAX_TRANSPORT_DATAGRAM_BYTES {
             return Err(Error::InvalidPacket);
         }
         let (remote, under_load) = match source {

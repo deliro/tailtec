@@ -28,8 +28,8 @@ use tailtec_core::{
     netmap::{DerpIpv4, DerpNode, MapSnapshot, RegionId},
     virtual_ip::TunnelPort,
     wireguard::{
-        EchoProbe, Encapsulated, EntropySource, Error, Ingress, MAX_DATAGRAM_BYTES, Source,
-        echo_reply,
+        EchoProbe, Encapsulated, EntropySource, Error, Ingress, MAX_DATAGRAM_BYTES,
+        MAX_TRANSPORT_DATAGRAM_BYTES, Source, echo_reply,
     },
 };
 use x25519_dalek::StaticSecret;
@@ -93,7 +93,7 @@ fn is_service_payload(data: &[u8]) -> bool {
     // The smallest supported inner IPv4/TCP packet needs 40 bytes plus
     // WireGuard's 32 bytes of transport overhead. An empty keepalive never
     // creates demand for a proxy session.
-    (72..=MAX_DATAGRAM_BYTES).contains(&data.len()) && data.starts_with(&[4, 0, 0, 0])
+    (72..=MAX_TRANSPORT_DATAGRAM_BYTES).contains(&data.len()) && data.starts_with(&[4, 0, 0, 0])
 }
 
 struct Relay {
@@ -935,7 +935,7 @@ impl RelayProbe<'_> {
         HardwareEntropy.fill(&mut token).map_err(|_| "entropy")?;
         let echo = EchoProbe::new(self.peer, token);
         let mut wg = [0; MAX_DATAGRAM_BYTES];
-        let mut plaintext = [0; MAX_DATAGRAM_BYTES];
+        let mut plaintext = [0; MAX_TRANSPORT_DATAGRAM_BYTES];
         let mut transaction = [0; 12];
         HardwareEntropy
             .fill(&mut transaction)
