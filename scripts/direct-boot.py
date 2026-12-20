@@ -67,8 +67,19 @@ def pack(elf, destination):
         )
         with raw.open("rb") as source:
             image = b"\xff" * ROM_HEADER_OFFSET + source.read(IMAGE_LIMIT - ROM_HEADER_OFFSET + 1)
-        check_image(image)
-        destination.write_bytes(image)
+    check_image(image)
+    output = tempfile.NamedTemporaryFile(dir=destination.parent, delete=False)
+    temporary = Path(output.name)
+    try:
+        with output:
+            os.fchmod(output.fileno(), 0o600)
+            output.write(image)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, destination)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
     print(f"{destination}: {len(image)} bytes, SHA-256 {sha256(image)}")
 
 

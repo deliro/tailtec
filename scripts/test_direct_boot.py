@@ -2,6 +2,7 @@ import contextlib
 import hashlib
 import importlib.util
 import io
+import os
 from pathlib import Path
 import stat
 import struct
@@ -45,6 +46,17 @@ def raw_image(payload=b"application"):
     return prefix.ljust(boot.LEGACY_GAP_END, b"\xff") + payload
 
 
+def pack_elf(directory):
+    elf = directory / "firmware.elf"
+    ident = b"\x7fELF\x01\x01\x01".ljust(16, b"\x00")
+    elf.write_bytes(ident + struct.pack("<HHII", 2, 94, 1, boot.ROM_ENTRY))
+    return elf
+
+
+def objcopy_image(command, *, check):
+    Path(command[-1]).write_bytes(raw_image()[boot.ROM_HEADER_OFFSET:])
+
+
 class Stub:
     def __init__(self, flash):
         self.flash = bytearray(flash)
@@ -73,6 +85,53 @@ class Stub:
 
 
 class DirectBootTest(unittest.TestCase):
+    def test_pack_atomically_writes_private_image(self):
+        for existing in (None, b"previous image"):
+            with self.subTest(existing=existing), tempfile.TemporaryDirectory() as work:
+                directory = Path(work)
+                elf = pack_elf(directory)
+                image = directory / "firmware.bin"
+                if existing is not None:
+                    image.write_bytes(existing)
+                    image.chmod(0o644)
+
+                replace = os.replace
+
+                def check_and_replace(temporary, destination):
+                    self.assertEqual(temporary.parent, directory)
+                    self.assertNotEqual(temporary, image)
+                    self.assertEqual(stat.S_IMODE(temporary.stat().st_mode), 0o600)
+                    self.assertEqual(temporary.read_bytes(), raw_image())
+                    self.assertEqual(image.read_bytes() if image.exists() else None, existing)
+                    replace(temporary, destination)
+
+                previous_umask = os.umask(0)
+                try:
+                    with patch.object(boot.subprocess, "run", side_effect=objcopy_image), \
+                            patch.object(boot.os, "replace", side_effect=check_and_replace), \
+                            contextlib.redirect_stdout(io.StringIO()):
+                        boot.pack(elf, image)
+                finally:
+                    os.umask(previous_umask)
+
+                self.assertEqual(image.read_bytes(), raw_image())
+                self.assertEqual(stat.S_IMODE(image.stat().st_mode), 0o600)
+                self.assertEqual(set(directory.iterdir()), {elf, image})
+
+    def test_pack_failure_preserves_previous_image_and_removes_temporary_file(self):
+        for operation in ("fsync", "replace"):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory() as work:
+                directory = Path(work)
+                elf = pack_elf(directory)
+                image = directory / "firmware.bin"
+                image.write_bytes(b"previous image")
+                with patch.object(boot.subprocess, "run", side_effect=objcopy_image), patch.object(
+                    boot.os, operation, side_effect=OSError("cannot write image")
+                ), self.assertRaisesRegex(OSError, "cannot write image"):
+                    boot.pack(elf, image)
+                self.assertEqual(image.read_bytes(), b"previous image")
+                self.assertEqual(set(directory.iterdir()), {elf, image})
+
     def test_rejects_invalid_images(self):
         valid = raw_image()
         boot.check_image(valid)
