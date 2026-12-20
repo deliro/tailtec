@@ -175,6 +175,8 @@ pub type Peers = MapVec<Node, 32>;
 pub struct Node {
     pub id: NodeId,
     pub user: u64,
+    /// Capability version reported for this node by the control plane.
+    pub capability_version: u32,
     pub key: PublicKey,
     pub disco_key: Option<PublicKey>,
     pub addresses: MapVec<IpPrefix, 4>,

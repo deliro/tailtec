@@ -2,16 +2,18 @@
 
 use core::net::{Ipv4Addr, Ipv6Addr};
 
-use tailtec_core::netmap::{DerpIpv4, DerpIpv6, MapError, MapParser, MapUpdate, StunPort};
+use tailtec_core::netmap::{
+    DerpIpv4, DerpIpv6, MapError, MapParser, MapSnapshot, MapUpdate, StunPort,
+};
 
 const INITIAL: &[u8] = br#"{
     "Node":{"ID":5,"User":9007199254740993,"Key":"nodekey:1111111111111111111111111111111111111111111111111111111111111111",
         "Addresses":["100.64.0.5/32","fd7a:115c:a1e0::5/128"],
-        "HomeDERP":14,"KeyExpiry":"0001-01-01T00:00:00Z","Machine":"ignored"},
+        "HomeDERP":14,"Cap":152,"KeyExpiry":"0001-01-01T00:00:00Z","Machine":"ignored"},
     "Peers":[{"ID":6,"User":9007199254740993,"Key":"nodekey:2222222222222222222222222222222222222222222222222222222222222222",
         "DiscoKey":"discokey:3333333333333333333333333333333333333333333333333333333333333333",
         "Addresses":["100.64.0.6/32"],"AllowedIPs":["100.64.0.6/32","192.168.0.0/24"],
-        "Endpoints":["203.0.113.4:41641","[2001:db8::4]:41641"],"DERP":"127.3.3.40:14",
+        "Cap":151,"Endpoints":["203.0.113.4:41641","[2001:db8::4]:41641"],"DERP":"127.3.3.40:14",
         "LastSeen":"2000-01-01T00:00:00Z","Hostinfo":{"Nested":[true,null,-1.25e+6,"\uD83D\uDE00"]}}],
     "DERPMap":{"Regions":{"14":{"RegionID":14,"Nodes":[{"Name":"14a","RegionID":14,
         "HostName":"derp14a.example.invalid","IPv4":"203.0.113.10","IPv6":"none",
@@ -40,6 +42,7 @@ fn retains_initial_map_across_arbitrary_boundaries() {
         let update = parse(INITIAL, stride).unwrap();
         let node = update.node.unwrap();
         assert_eq!(node.id, 5);
+        assert_eq!(node.capability_version, 152);
         assert_eq!(node.user, 9_007_199_254_740_993);
         assert_eq!(node.key, [0x11; 32]);
         assert_eq!(node.addresses.len(), 2);
@@ -52,6 +55,7 @@ fn retains_initial_map_across_arbitrary_boundaries() {
             panic!("expected one peer");
         };
         assert_eq!(peer.id, 6);
+        assert_eq!(peer.capability_version, 151);
         assert_eq!(peer.user, node.user);
         assert_eq!(peer.disco_key, Some([0x33; 32]));
         assert_eq!(peer.home_derp, Some(14));
@@ -86,6 +90,37 @@ fn retains_initial_map_across_arbitrary_boundaries() {
         assert_eq!(rule.destinations.len(), 1);
         assert!(rule.protocols.contains(6));
         assert!(!rule.protocols.contains(17));
+    }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn applies_peer_capability_changes_without_replacing_the_key() {
+    let mut snapshot = MapSnapshot::new();
+    snapshot.apply(parse(INITIAL, 7).unwrap()).unwrap();
+    let key = [0x22; 32];
+    assert_eq!(snapshot.peer(&key).unwrap().capability_version, 151);
+
+    for (delta, expected) in [
+        (
+            br#"{"PeersChangedPatch":[{"NodeID":6,"Cap":152}]}"#.as_slice(),
+            152,
+        ),
+        (
+            br#"{"PeersChangedPatch":[{"NodeID":6,"Cap":0}]}"#.as_slice(),
+            152,
+        ),
+        (
+            br#"{"PeersChangedPatch":[{"NodeID":6,"Online":true}]}"#.as_slice(),
+            152,
+        ),
+        (
+            br#"{"PeersChangedPatch":[{"NodeID":6,"Cap":151}]}"#.as_slice(),
+            151,
+        ),
+    ] {
+        snapshot.apply(parse(delta, 7).unwrap()).unwrap();
+        assert_eq!(snapshot.peer(&key).unwrap().capability_version, expected);
     }
 }
 

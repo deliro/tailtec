@@ -1,6 +1,7 @@
 mod json;
 mod values;
 
+use core::num::NonZeroU32;
 use heapless::Vec;
 
 use self::json::{Lexer, Token, is_space};
@@ -178,6 +179,7 @@ enum Field {
     TkaDisabled,
     Id,
     User,
+    CapabilityVersion,
     Key,
     DiscoKey,
     Addresses,
@@ -444,6 +446,7 @@ impl Data {
             Scope::Node | Scope::Peer | Scope::ChangedPeer => &[
                 ("ID", Field::Id),
                 ("User", Field::User),
+                ("Cap", Field::CapabilityVersion),
                 ("Key", Field::Key),
                 ("DiscoKey", Field::DiscoKey),
                 ("Addresses", Field::Addresses),
@@ -458,6 +461,7 @@ impl Data {
             ],
             Scope::Patch => &[
                 ("NodeID", Field::NodeId),
+                ("Cap", Field::CapabilityVersion),
                 ("Key", Field::Key),
                 ("DiscoKey", Field::DiscoKey),
                 ("Endpoints", Field::PatchEndpoints),
@@ -742,6 +746,14 @@ impl Data {
             Field::Id => self.node()?.id = number(token, raw)?,
             Field::User => self.node()?.user = number(token, raw)?,
             Field::NodeId => self.patch()?.id = number(token, raw)?,
+            Field::CapabilityVersion => {
+                let version = number(token, raw)?;
+                if let Some(patch) = &mut self.patch {
+                    patch.capability_version = NonZeroU32::new(version);
+                } else {
+                    self.node()?.capability_version = version;
+                }
+            }
             Field::Key => {
                 let key = key(text(token, raw)?, "nodekey:")?;
                 if key == [0; 32] {

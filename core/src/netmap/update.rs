@@ -2,7 +2,7 @@ use super::{
     DerpRegion, DerpRegions, FilterRule, IpRange, MapError, MapString, MapVec, Node, NodeId, Peers,
     PublicKey, RegionId, Rules,
 };
-use core::net::SocketAddr;
+use core::{net::SocketAddr, num::NonZeroU32};
 
 /// Maximum heap payload for a staged response or a retained snapshot.
 pub const MAX_MAP_HEAP_BYTES: usize = 24 * 1024;
@@ -48,6 +48,7 @@ impl MapUpdate {
 #[derive(Debug, Default)]
 pub struct PeerPatch {
     pub id: NodeId,
+    pub capability_version: Option<NonZeroU32>,
     pub key: Option<PublicKey>,
     // Outer None means unchanged, inner None explicitly clears the value.
     #[allow(clippy::option_option)]
@@ -66,6 +67,9 @@ impl PeerPatch {
     }
 
     fn apply(self, peer: &mut Node) {
+        if let Some(version) = self.capability_version {
+            peer.capability_version = version.get();
+        }
         if let Some(key) = self.key {
             peer.key = key;
         }
