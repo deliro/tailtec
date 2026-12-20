@@ -16,6 +16,12 @@ repos:
       - id: clippy-firmware
         name: Clippy (ESP32-S3)
         language: system
-        entry: sh -c 'cd firmware && cargo +esp clippy --locked --release --bin tailtec-firmware -- -D warnings'
+        entry: |
+          sh -c '
+            if ! command -v xtensa-esp32s3-elf-gcc >/dev/null 2>&1 && [ -f .tools/export-esp.sh ]; then
+              . ./.tools/export-esp.sh || exit
+            fi
+            cd firmware && cargo +esp clippy --locked --release --bin tailtec-firmware -- -D warnings
+          '
         pass_filenames: false
         always_run: true
