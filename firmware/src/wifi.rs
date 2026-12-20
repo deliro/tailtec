@@ -363,6 +363,24 @@ pub async fn check(
         .with_dynamic_rx_buf_num(20)
         .with_rx_queue_size(crate::control::direct::WIFI_RX_QUEUE)
         .with_tx_queue_size(16);
+    #[cfg(feature = "xiao-psram-adaptive-cap64")]
+    let config = {
+        // Keep the native RX Block Ack window (six frames) below both RX
+        // limits. Match the application queues to the native dynamic pools.
+        const FRAMES: u8 = 8;
+        esp_println::println!(
+            "TAILTEC WIFI BUFFERS static_rx={} dynamic_rx={} dynamic_tx={}",
+            FRAMES,
+            FRAMES,
+            FRAMES
+        );
+        config
+            .with_static_rx_buf_num(FRAMES)
+            .with_dynamic_rx_buf_num(u16::from(FRAMES))
+            .with_rx_queue_size(usize::from(FRAMES))
+            .with_dynamic_tx_buf_num(u16::from(FRAMES))
+            .with_tx_queue_size(usize::from(FRAMES))
+    };
     #[cfg(feature = "xiao-wifi-cpu1")]
     let config = crate::wifi_cpu1::configure(config, boot);
     let Ok(mut radio) = WifiController::new(device, config) else {

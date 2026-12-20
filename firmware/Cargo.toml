@@ -7,6 +7,17 @@ edition = "2024"
 default = ["heltec"]
 heltec = ["dep:embedded-graphics", "dep:rtos-trace", "dep:ssd1306", "esp-println/uart", "esp-rtos/rtos-trace", "tailtec-core/wireguard-traffic"]
 headless-xiao = ["dep:portable-atomic", "esp-println/jtag-serial"]
+xiao-cap64 = [
+    "xiao-psram-adaptive-cap64",
+    "xiao-psram-xip",
+    "xiao-psram-80",
+    "xiao-route-scratch",
+    "xiao-wifi-cpu1",
+    "xiao-wg-fast-rounds",
+    "xiao-word-dataplane",
+    "xiao-egress-candidates",
+    "embassy-net/tailtec-udp-stack-audit",
+]
 xiao-legacy-diagnostics = ["headless-xiao"]
 xiao-clock-refresh-lab = ["headless-xiao"]
 xiao-forward-profile = ["headless-xiao", "dep:xtensa-lx", "tailtec-core/xtensa-forward-profile"]
@@ -27,8 +38,8 @@ xiao-psram-full-test = ["xiao-psram-windows"]
 xiao-psram-cap32 = ["xiao-psram-full-test"]
 xiao-psram-cap48 = ["xiao-psram-cap32"]
 xiao-psram-adaptive = ["xiao-psram-cap32"]
-xiao-psram-adaptive-cap64 = ["xiao-psram-adaptive"]
-xiao-kem-workspace = ["xiao-psram-adaptive-cap64", "tailtec-core/reusable-kem-workspace"]
+xiao-psram-adaptive-cap64 = ["xiao-psram-adaptive", "xiao-kem-workspace"]
+xiao-kem-workspace = ["xiao-psram-cap32", "tailtec-core/reusable-kem-workspace"]
 xiao-route-scratch = ["xiao-psram-adaptive-cap64"]
 xiao-word-dataplane = ["xiao-wg-hot-iram", "tailtec-core/esp32s3-wg-word-xor", "embassy-net/tailtec-word-checksum"]
 xiao-wg-hot-iram = ["headless-xiao", "tailtec-core/esp32s3-wg-hot-iram"]
