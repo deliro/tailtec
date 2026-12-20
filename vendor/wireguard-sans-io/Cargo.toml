@@ -64,6 +64,10 @@ name = "interop_relay"
 path = "examples/interop_relay.rs"
 
 [[example]]
+name = "interop_tailscale"
+path = "examples/interop_tailscale.rs"
+
+[[example]]
 name = "perf"
 path = "examples/perf.rs"
 
