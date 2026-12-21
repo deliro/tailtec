@@ -23,6 +23,7 @@ tailnet через Wi-Fi сети установки. После регистр�
 - [Локальный предпросмотр OLED и портала](scripts/ui-preview/README.md)
 - [Обновление, восстановление и физическая защита XIAO](docs/adr/0002-xiao-boot-and-recovery.md)
 - [Глоссарий](GLOSSARY.md)
+- [Задачи, спецификации и отчёты об ошибках](https://github.com/deliro/tailtec/issues)
 
 ## Прошивка по USB
 

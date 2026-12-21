@@ -2,7 +2,7 @@
 
 ### Issue tracker
 
-Issues and specifications live locally in `.scratch/`.
+Issues and specifications are tracked in [GitHub Issues](https://github.com/deliro/tailtec/issues).
 Before working with them, read `docs/agents/issue-tracker.md`.
 
 ### Triage labels

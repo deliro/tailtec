@@ -1,6 +1,6 @@
 # Triage labels
 
-For local issues, record the label in the `Status:` line.
+Apply the matching label to the GitHub issue in `deliro/tailtec`.
 
 | Skill role | Tracker value | Meaning |
 | --- | --- | --- |
